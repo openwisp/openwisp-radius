@@ -3,6 +3,7 @@
 import os
 import runpy
 import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -94,3 +95,29 @@ class TestFullSuite(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 runner["run_full_suite"]()
         self.assertEqual(run.call_count, 5)
+
+    def test_focused_monitoring_labels_select_monitoring_settings(self):
+        labels = (
+            "openwisp_radius.integrations.monitoring.tests",
+            "openwisp_radius.integrations.monitoring.management.commands."
+            "test_rebuild_radius_accounting_metrics",
+        )
+        for label in labels:
+            with self.subTest(label=label), patch.dict(os.environ), patch.object(
+                sys, "path", sys.path[:]
+            ), patch.object(sys, "argv", ["runtests", label]):
+                os.environ.pop("MONITORING_INTEGRATION", None)
+
+                def setup():
+                    self.assertEqual(os.environ["MONITORING_INTEGRATION"], "1")
+
+                with patch("django.setup", side_effect=setup), patch(
+                    "openwisp_utils.test.runner.validate_test_labels"
+                ) as validate, patch(
+                    "django.core.management.execute_from_command_line"
+                ) as execute:
+                    with self.assertRaises(SystemExit) as result:
+                        runpy.run_path("runtests", run_name="__main__")
+                self.assertEqual(result.exception.code, 0)
+                validate.assert_called_once()
+                execute.assert_called_once_with(["runtests", "test", label])
