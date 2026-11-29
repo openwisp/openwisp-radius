@@ -1,12 +1,14 @@
+from itertools import groupby
+from operator import attrgetter
+
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from openwisp_monitoring.db import timeseries_db
 from swapper import load_model
 
+from openwisp_radius.integrations.monitoring import settings as app_settings
 from openwisp_radius.integrations.monitoring import tasks
-from openwisp_radius.integrations.monitoring.utils import sha1_hash
-from openwisp_radius.utils import MAC_ADDRESS_PATTERN, sanitize_mac_address
 
 RadiusAccounting = load_model("openwisp_radius", "RadiusAccounting")
 
@@ -75,25 +77,32 @@ class Command(BaseCommand):
         if not options["commit"]:
             self.stdout.write(f"Dry run: {count} closed sessions would be processed.")
             return
+        processed = 0
         chunk_size = options["chunk_size"]
         self.stdout.write(f"Starting to rebuild {count} accounting metrics.")
-        for processed, session in enumerate(
-            queryset.iterator(chunk_size=chunk_size), start=1
+        # sessions closed by the same NAS reboot share the stop time, so all
+        # their points are deleted before any of them is written again
+        for stop_time, group in groupby(
+            queryset.iterator(chunk_size=chunk_size), key=attrgetter("stop_time")
         ):
-            self._delete_radius_accounting_metric(session)
-            tasks.post_save_radiusaccounting(
-                username=session.username,
-                organization_id=str(session.organization_id),
-                input_octets=session.input_octets,
-                output_octets=session.output_octets,
-                calling_station_id=session.calling_station_id,
-                called_station_id=session.called_station_id,
-                time=session.stop_time,
-            )
-            if processed % chunk_size == 0 or processed == count:
-                self.stdout.write(
-                    f"Processed {processed} of {count} accounting metrics."
+            sessions = list(group)
+            for organization_id in {session.organization_id for session in sessions}:
+                self._delete_radius_accounting_metrics(stop_time, organization_id)
+            for session in sessions:
+                tasks.post_save_radiusaccounting(
+                    username=session.username,
+                    organization_id=str(session.organization_id),
+                    input_octets=session.input_octets,
+                    output_octets=session.output_octets,
+                    calling_station_id=session.calling_station_id,
+                    called_station_id=session.called_station_id,
+                    time=session.stop_time,
                 )
+                processed += 1
+                if processed % chunk_size == 0 or processed == count:
+                    self.stdout.write(
+                        f"Processed {processed} of {count} accounting metrics."
+                    )
 
     def _parse_datetime(self, value, option):
         parsed = parse_datetime(value)
@@ -103,41 +112,20 @@ class Command(BaseCommand):
             parsed = timezone.make_aware(parsed)
         return parsed
 
-    def _delete_radius_accounting_metric(self, session):
-        calling_station_ids = self._get_station_id_formats(session.calling_station_id)
-        tags = {
-            "organization_id": [session.organization_id],
-            "calling_station_id": map(sha1_hash, calling_station_ids),
-            "called_station_id": self._get_station_id_formats(
-                session.called_station_id
-            ),
-        }
-        where = " AND ".join(
-            "({})".format(
-                " OR ".join(
-                    f"\"{key}\" = '{self._escape_tag_value(value)}'" for value in values
-                )
-            )
-            for key, values in tags.items()
+    def _delete_radius_accounting_metrics(self, stop_time, organization_id):
+        """
+        Station IDs are not matched: points can predate the normalization
+        of MAC addresses, which leaves no trace of their original format.
+        """
+        organization_ids = [organization_id]
+        if app_settings.SHARED_ACCOUNTING:
+            # points without a related device are written without
+            # organization_id, which InfluxQL matches with ''
+            organization_ids.append("")
+        where = " OR ".join(
+            f"\"organization_id\" = '{value}'" for value in organization_ids
         )
         timeseries_db.query(
-            "DELETE FROM radius_acc "
-            f"WHERE time = '{session.stop_time.isoformat()}' AND {where}"
+            f"DELETE FROM radius_acc WHERE time = '{stop_time.isoformat()}' "
+            f"AND ({where})"
         )
-
-    def _get_station_id_formats(self, station_id):
-        """
-        Returns the values a point may have been tagged with, which can
-        predate the normalization of MAC addresses.
-        """
-        if not station_id or not MAC_ADDRESS_PATTERN.fullmatch(station_id):
-            return [station_id]
-        mac = sanitize_mac_address(station_id)
-        dotted = "{}{}.{}{}.{}{}".format(*mac.split(":"))
-        formats = (mac, mac.replace(":", "-"), dotted)
-        # shortcut: mixed case legacy tags are not matched, the migration
-        # overwrites the original casing and calling station IDs are hashed
-        return {station_id, *formats, *(value.lower() for value in formats)}
-
-    def _escape_tag_value(self, value):
-        return str(value).replace("'", r"\'")

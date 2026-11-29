@@ -2330,6 +2330,28 @@ class TestMacAddressRoaming(AcctMixin, ApiTokenMixin, BaseTransactionTestCase):
                     "CoovaChilli-Max-Total-Octets": 1487813647,
                 },
             )
+
+        with self.subTest("Test mac address has open sessions in another org"):
+            org2 = self._create_org(name="org2", slug="org2")
+            OrganizationRadiusSettings.objects.get_or_create(organization=org2)
+            OrganizationRadiusSettings.objects.update(mac_addr_roaming_enabled=True)
+            self._create_radius_accounting(
+                **{
+                    **acct_post_data,
+                    "unique_id": "org2-session",
+                    "username": "bob",
+                    "organization": org2,
+                    "calling_station_id": "00:11:22:33:44:55",
+                }
+            )
+            response = self._authorize_user(
+                username=acct_post_data["calling_station_id"],
+                password=acct_post_data["calling_station_id"],
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                response.data, None, "roamed to the session of another organization"
+            )
         OrganizationRadiusSettings.objects.update(mac_addr_roaming_enabled=False)
 
     def test_mac_addr_roaming_accounting_view(self):

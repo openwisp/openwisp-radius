@@ -58,10 +58,15 @@ def sanitize_station_ids(apps, schema_editor):
                 manager.exclude(**{f"{field}__isnull": True})
                 .exclude(**{field: ""})
                 .values_list("pk", field)
-                .order_by()
-                .iterator(chunk_size=batch_size)
+                .order_by("pk")
             )
-            for batch in _batched_iterator(rows, batch_size):
+            last_pk = None
+            # keyset pages instead of iterator(): MySQL drivers buffer
+            # the whole result set in memory and radacct can be huge
+            while batch := list(
+                (rows if last_pk is None else rows.filter(pk__gt=last_pk))[:batch_size]
+            ):
+                last_pk = batch[-1][0]
                 pks_by_value = defaultdict(list)
                 for pk, value in batch:
                     pks_by_value[value].append(pk)

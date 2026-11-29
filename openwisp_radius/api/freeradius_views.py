@@ -135,15 +135,21 @@ class FreeradiusApiAuthentication(BaseAuthentication):
             return username, request
         calling_station_id = RE_MAC_ADDR.match(username)[0]
         # Get the most recent open session for the roaming user
+        open_sessions = RadiusAccounting.objects.filter(
+            calling_station_id=calling_station_id, stop_time=None
+        )
         open_session = (
-            RadiusAccounting.objects.select_related("organization__radius_settings")
-            .filter(calling_station_id=calling_station_id, stop_time=None)
+            open_sessions.select_related("organization__radius_settings")
             .order_by("-start_time")
             .first()
         )
         if (
             not open_session
             or not open_session.organization.radius_settings.mac_addr_roaming_enabled
+            # tokenless requests have no organization to pick the session from
+            or open_sessions.exclude(
+                organization_id=open_session.organization_id
+            ).exists()
         ):
             return None, None
         username = open_session.username
