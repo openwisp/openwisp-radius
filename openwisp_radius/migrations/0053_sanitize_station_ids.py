@@ -12,6 +12,10 @@ def _field(**kwargs):
 
 
 class Migration(migrations.Migration):
+    # commits each batch, so the rows of open sessions are not locked until
+    # the whole table is converted; rerunning resumes, converted rows are skipped
+    atomic = False
+
     dependencies = [
         ("openwisp_radius", "0052_alter_radiusaccounting_session_time"),
     ]
@@ -47,8 +51,6 @@ class Migration(migrations.Migration):
                 db_column="callingstationid", verbose_name="calling station ID"
             ),
         ),
-        # shortcut: converts all rows in a single transaction,
-        # split into batches if this becomes a problem on huge tables
         migrations.RunPython(
             sanitize_station_ids, reverse_code=migrations.RunPython.noop
         ),
