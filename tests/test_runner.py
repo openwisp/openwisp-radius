@@ -101,6 +101,8 @@ class TestFullSuite(unittest.TestCase):
             "openwisp_radius.integrations.monitoring.tests",
             "openwisp_radius.integrations.monitoring.management.commands."
             "test_rebuild_radius_accounting_metrics",
+            "openwisp_radius.integrations.monitoring.tests.test_admin."
+            "TestDeviceAdmin.test_radius_session_tab",
         )
         for label in labels:
             with self.subTest(label=label), patch.dict(os.environ), patch.object(
