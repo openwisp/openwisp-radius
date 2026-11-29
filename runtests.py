@@ -8,7 +8,7 @@ import sys
 from openwisp_utils.test.runner import (
     InvalidTestArgument,
     compile_test_label_pattern,
-    parse_test_arguments,
+    prepare_focused_django_tests,
     validate_test_labels,
 )
 
@@ -38,24 +38,14 @@ def run_focused_tests(arguments):
         allow_subpackages=True,
     )
     try:
-        labels, flags = parse_test_arguments(
-            arguments, pattern, ("--failfast", "--noinput"), require_label=True
+        labels = prepare_focused_django_tests(
+            arguments, pattern, sample_modules, ("--failfast", "--noinput")
         )
-        sample_labels = [
-            label for label in labels if label.group("module") in sample_modules
-        ]
-        if sample_labels and len(sample_labels) != len(labels):
-            raise InvalidTestArgument(
-                "Unsupported test argument: run sample app tests separately"
-            )
-        if sample_labels:
-            os.environ["SAMPLE_APP"] = "1"
         if any(
             label.group("module").startswith("openwisp_radius.integrations.monitoring.")
             for label in labels
         ):
             os.environ["MONITORING_INTEGRATION"] = "1"
-        sys.argv[1:] = ["test", *(label.group(0) for label in labels), *flags]
         django.setup()
         validate_test_labels(labels)
     except InvalidTestArgument as error:
