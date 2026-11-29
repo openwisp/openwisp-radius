@@ -32,6 +32,8 @@ def run_focused_tests(arguments):
             *sample_modules,
             "openwisp2.integrations.tests",
             "openwisp_radius.integrations.monitoring.tests",
+            "openwisp_radius.integrations.monitoring.management.commands."
+            "test_rebuild_radius_accounting_metrics",
         ),
         allow_subpackages=True,
     )
