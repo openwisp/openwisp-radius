@@ -2,6 +2,7 @@
 
 import os
 import runpy
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -9,9 +10,16 @@ from unittest.mock import patch
 class TestFullSuite(unittest.TestCase):
     def test_full_suite_selects_each_configuration_and_retries(self):
         runner = runpy.run_path("runtests")
+
+        def execute(command, **kwargs):
+            status = 1 if "--parallel" in command else 0
+            if status and kwargs.get("check"):
+                raise subprocess.CalledProcessError(status, command)
+            return subprocess.CompletedProcess(command, status)
+
         with patch.dict(os.environ, {"SAMPLE_APP": "1", "MONITORING_INTEGRATION": "1"}):
             with patch("subprocess.run") as run:
-                run.return_value.returncode = 1
+                run.side_effect = execute
                 runner["run_full_suite"]()
             calls = run.call_args_list
             self.assertEqual(len(calls), 9)
@@ -63,3 +71,26 @@ class TestFullSuite(unittest.TestCase):
             for index in (1, 2, 3, 4, 6):
                 self.assertNotIn("MONITORING_INTEGRATION", calls[index].kwargs["env"])
             self.assertEqual(calls[5].kwargs["env"]["MONITORING_INTEGRATION"], "1")
+
+    def test_successful_parallel_runs_do_not_retry(self):
+        runner = runpy.run_path("runtests")
+        with patch("subprocess.run") as run:
+            run.return_value.returncode = 0
+            runner["run_full_suite"]()
+        calls = run.call_args_list
+        self.assertEqual(len(calls), 7)
+        self.assertTrue(all(call.args[0][0] != "./runtests" for call in calls))
+
+    def test_terminal_failure_stops_the_suite(self):
+        runner = runpy.run_path("runtests")
+
+        def execute(command, **kwargs):
+            status = 1 if "--tag=no_parallel" in command else 0
+            if status and kwargs.get("check"):
+                raise subprocess.CalledProcessError(status, command)
+            return subprocess.CompletedProcess(command, status)
+
+        with patch("subprocess.run", side_effect=execute) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                runner["run_full_suite"]()
+        self.assertEqual(run.call_count, 5)
