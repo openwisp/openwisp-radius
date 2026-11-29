@@ -1,6 +1,3 @@
-from itertools import groupby
-from operator import attrgetter
-
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
@@ -82,13 +79,19 @@ class Command(BaseCommand):
         self.stdout.write(f"Starting to rebuild {count} accounting metrics.")
         # sessions closed by the same NAS reboot share the stop time, so all
         # their points are deleted before any of them is written again
-        for stop_time, group in groupby(
-            queryset.iterator(chunk_size=chunk_size), key=attrgetter("stop_time")
-        ):
-            sessions = list(group)
-            for organization_id in {session.organization_id for session in sessions}:
+        stop_times = (
+            queryset.order_by("stop_time")
+            .values_list("stop_time", flat=True)
+            .distinct()
+        )
+        for stop_time in stop_times.iterator(chunk_size=chunk_size):
+            sessions = queryset.filter(stop_time=stop_time)
+            organization_ids = (
+                sessions.order_by().values_list("organization_id", flat=True).distinct()
+            )
+            for organization_id in organization_ids:
                 self._delete_radius_accounting_metrics(stop_time, organization_id)
-            for session in sessions:
+            for session in sessions.iterator(chunk_size=chunk_size):
                 tasks.post_save_radiusaccounting(
                     username=session.username,
                     organization_id=str(session.organization_id),

@@ -80,13 +80,17 @@ class TestRebuildRadiusAccountingMetrics(
         )
         query = "SELECT * FROM radius_acc"
         # without a related device, shared accounting writes points
-        # without the organization_id tag; it runs first because the
-        # metric keeps organization_id once a write has added it
-        for shared_accounting in (True, False):
+        # without the organization_id tag
+        for shared_accounting, organization_id in (
+            (True, None),
+            (False, str(session.organization_id)),
+        ):
             with (
                 self.subTest(shared_accounting=shared_accounting),
                 patch.object(app_settings, "SHARED_ACCOUNTING", shared_accounting),
             ):
+                # the metric keeps the tags added by the writes of other subtests
+                self.metric_model.objects.filter(configuration="radius_acc").delete()
                 timeseries_db.delete_metric_data()
                 for called_station_id, calling_station_id in legacy_formats:
                     post_save_radiusaccounting(
@@ -98,8 +102,11 @@ class TestRebuildRadiusAccountingMetrics(
                         called_station_id=called_station_id,
                         time=session.stop_time,
                     )
+                points = timeseries_db.get_list_query(query)
+                self.assertEqual(len(points), len(legacy_formats))
                 self.assertEqual(
-                    len(timeseries_db.get_list_query(query)), len(legacy_formats)
+                    {point.get("organization_id") for point in points},
+                    {organization_id},
                 )
                 call_command(
                     "rebuild_radius_accounting_metrics", commit=True, stdout=StringIO()
