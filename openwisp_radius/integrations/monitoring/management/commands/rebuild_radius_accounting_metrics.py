@@ -47,28 +47,34 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        queryset = RadiusAccounting.objects.filter(
+        reboots = RadiusAccounting.objects.filter(
             stop_time__isnull=False,
             terminate_cause="NAS-Reboot",
         )
         if options["start"]:
-            queryset = queryset.filter(
+            reboots = reboots.filter(
                 stop_time__gte=self._parse_datetime(options["start"], "start")
             )
         if options["end"]:
-            queryset = queryset.filter(
+            reboots = reboots.filter(
                 stop_time__lte=self._parse_datetime(options["end"], "end")
             )
-        queryset = queryset.order_by("stop_time", "unique_id").only(
-            "unique_id",
-            "username",
-            "organization_id",
-            "input_octets",
-            "output_octets",
-            "calling_station_id",
-            "called_station_id",
-            "stop_time",
-            "terminate_cause",
+        # points are deleted by stop time, hence sessions closed for other
+        # reasons at the same time as a reboot must be written again too
+        queryset = (
+            RadiusAccounting.objects.filter(stop_time__in=reboots.values("stop_time"))
+            .order_by("stop_time", "unique_id")
+            .only(
+                "unique_id",
+                "username",
+                "organization_id",
+                "input_octets",
+                "output_octets",
+                "calling_station_id",
+                "called_station_id",
+                "stop_time",
+                "terminate_cause",
+            )
         )
         count = queryset.count()
         if not options["commit"]:

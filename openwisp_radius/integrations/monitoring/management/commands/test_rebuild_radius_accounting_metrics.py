@@ -182,6 +182,50 @@ class TestRebuildRadiusAccountingMetrics(
             )
 
     @patch("logging.Logger.warning")
+    def test_rebuild_radius_accounting_metrics_same_stop_time(self, *args):
+        from openwisp_radius.integrations.monitoring import settings as app_settings
+        from openwisp_radius.integrations.monitoring.tasks import (
+            post_save_radiusaccounting,
+        )
+
+        org2 = self._get_org("org2")
+        stop_time = timezone.now()
+        self._create_closed_accounting_without_metric(
+            unique_id="reboot-session",
+            called_station_id="11:22:33:44:55:66",
+            stop_time=stop_time,
+        )
+        session = self._create_closed_accounting_without_metric(
+            unique_id="timeout-session",
+            organization=org2,
+            called_station_id="AA:BB:CC:DD:EE:FF",
+            terminate_cause="Session-Timeout",
+            stop_time=stop_time,
+        )
+        with patch.object(app_settings, "SHARED_ACCOUNTING", True):
+            post_save_radiusaccounting(
+                username=session.username,
+                organization_id=str(org2.id),
+                input_octets=session.input_octets,
+                output_octets=session.output_octets,
+                calling_station_id=session.calling_station_id,
+                called_station_id=session.called_station_id,
+                time=session.stop_time,
+            )
+            call_command(
+                "rebuild_radius_accounting_metrics", commit=True, stdout=StringIO()
+            )
+        points = timeseries_db.get_list_query("SELECT * FROM radius_acc")
+        self.assertEqual(
+            len(points), 2, "the point of a session closed at the same time was lost"
+        )
+        self.assertEqual(
+            {point.get("organization_id") for point in points},
+            {None},
+            "the points are expected to have no related device",
+        )
+
+    @patch("logging.Logger.warning")
     def test_rebuild_radius_accounting_metrics_same_reboot(self, *args):
         stop_time = timezone.now()
         for method in ("mobile_phone", "manual"):
