@@ -1557,6 +1557,41 @@ class TestFreeradiusApi(AcctMixin, ApiTokenMixin, BaseTestCase):
         other_session.refresh_from_db()
         self.assertIsNone(other_session.stop_time)
 
+    @freeze_time(START_DATE)
+    def test_accounting_stop_stores_maximum_session_time(self):
+        session = self._create_radius_accounting(**self._acct_initial_data)
+        data = self.acct_post_data
+        data.update(status_type="Stop", session_time="4294967295")
+        response = self.post_json(self._get_accounting_params(**data))
+        self.assertEqual(response.status_code, 200)
+        session.refresh_from_db()
+        self.assertEqual(session.session_time, 4_294_967_295)
+
+    @freeze_time(START_DATE)
+    @mock.patch("logging.Logger.warn")
+    def test_accounting_rejects_out_of_range_session_time(self, mocked_logger):
+        session = self._create_radius_accounting(**self._acct_initial_data)
+        data = self.acct_post_data
+        data["status_type"] = "Interim-Update"
+
+        with self.subTest("Below zero"):
+            response = self.post_json(
+                self._get_accounting_params(**dict(data, session_time="-1"))
+            )
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.data["session_time"][0].code, "min_value")
+            session.refresh_from_db()
+            self.assertEqual(session.session_time, 0)
+
+        with self.subTest("Above the RADIUS maximum"):
+            response = self.post_json(
+                self._get_accounting_params(**dict(data, session_time="4294967296"))
+            )
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.data["session_time"][0].code, "max_value")
+            session.refresh_from_db()
+            self.assertEqual(session.session_time, 0)
+
 
 class TestTransactionFreeradiusApi(
     AcctMixin,
@@ -2116,40 +2151,31 @@ class TestTransactionFreeradiusApi(
         self.assertEqual(response.status_code, 200)
         self.assertNotEqual(rad_token, second_rad_token)
 
+    @mock.patch.object(app_settings, "COUNTERS", [])
     def test_authorize_limits_session_to_retention(self):
         self._get_org_user()
-        with mock.patch.object(app_settings, "ACCOUNTING_RETENTION_DAYS", 1):
-            with mock.patch.object(app_settings, "COUNTERS", []):
-                response = self._authorize_user(auth_header=self.auth_header)
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data["Session-Timeout"], {"op": "<=", "value": 86400})
 
-    def test_authorize_without_retention_has_no_default_timeout(self):
-        self._get_org_user()
-        with mock.patch.object(app_settings, "ACCOUNTING_RETENTION_DAYS", None):
-            with mock.patch.object(app_settings, "COUNTERS", []):
+        with self.subTest("configured retention sets the default timeout"):
+            with mock.patch.object(app_settings, "ACCOUNTING_RETENTION_DAYS", 1):
                 response = self._authorize_user(auth_header=self.auth_header)
-        self.assertEqual(response.status_code, 200)
-        self.assertNotIn("Session-Timeout", response.data)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                response.data["Session-Timeout"], {"op": "<=", "value": 86400}
+            )
 
-    def test_authorize_caps_timeout_at_radius_attribute_maximum(self):
-        self._get_org_user()
-        with mock.patch.object(app_settings, "ACCOUNTING_RETENTION_DAYS", 100000):
-            with mock.patch.object(app_settings, "COUNTERS", []):
+        with self.subTest("indefinite retention adds no default timeout"):
+            with mock.patch.object(app_settings, "ACCOUNTING_RETENTION_DAYS", None):
                 response = self._authorize_user(auth_header=self.auth_header)
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.data["Session-Timeout"], {"op": "<=", "value": 2**32 - 1}
-        )
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn("Session-Timeout", response.data)
 
-    @mock.patch.object(app_settings, "COUNTERS", [])
-    @mock.patch.object(app_settings, "ACCOUNTING_RETENTION_DAYS", 1)
-    def test_retention_default_preserves_shorter_freeradius_policy(self):
-        self._get_org_user()
-        response = self._authorize_user(auth_header=self.auth_header)
-        self.assertEqual(response.status_code, 200)
-        # FreeRADIUS applies <= as a ceiling, unlike a scalar's := assignment.
-        self.assertEqual(response.data["Session-Timeout"], {"op": "<=", "value": 86400})
+        with self.subTest("large retention is capped at the RADIUS attribute maximum"):
+            with mock.patch.object(app_settings, "ACCOUNTING_RETENTION_DAYS", 100000):
+                response = self._authorize_user(auth_header=self.auth_header)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                response.data["Session-Timeout"], {"op": "<=", "value": 2**32 - 1}
+            )
 
     @mock.patch.object(app_settings, "COUNTERS", [])
     @mock.patch.object(app_settings, "ACCOUNTING_RETENTION_DAYS", 1)

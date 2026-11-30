@@ -1889,9 +1889,14 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
     def test_reconciliation_processes_groups_beyond_first_batch(
         self, recover, batch_write
     ):
-        metric = self.metric_model(
-            key="radius_acc", configuration="radius_acc", field_name="input_octets"
-        )
+        def build_metric(organization_id, called_station_id, tags):
+            return self.metric_model(
+                key="radius_acc",
+                configuration="radius_acc",
+                field_name="input_octets",
+                extra_tags=tags,
+            )
+
         # SQL aggregation and device lookup have separate coverage. Synthetic
         # groups make the batching boundary independent of device setup cost.
         rows = [
@@ -1904,7 +1909,9 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             for group_number in range(1001)
         ]
         with patch(f"{ACCOUNTING_PATH}._accounting_totals", return_value=iter(rows)):
-            with patch(f"{ACCOUNTING_PATH}.accounting_metric", return_value=metric):
+            with patch(
+                f"{ACCOUNTING_PATH}.accounting_metric", side_effect=build_metric
+            ):
                 reconcile_radius_traffic(seed=True)
         self.assertEqual(
             [len(call.args[0]) for call in batch_write.call_args_list], [1000, 1]
@@ -1915,10 +1922,20 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         with patch(
             f"{ACCOUNTING_PATH}._accounting_totals", return_value=iter(current_rows)
         ):
-            with patch(f"{ACCOUNTING_PATH}.accounting_metric", return_value=metric):
+            with patch(
+                f"{ACCOUNTING_PATH}.accounting_metric", side_effect=build_metric
+            ):
                 reconcile_radius_traffic()
         self.assertEqual(
             [len(call.args[0]) for call in batch_write.call_args_list], [1000, 1]
+        )
+        self.assertCountEqual(
+            [
+                metric.extra_tags["called_station_id"]
+                for call in batch_write.call_args_list
+                for metric, options in call.args[0]
+            ],
+            [row["clean_called_station_id"] for row in rows],
         )
         self.assertEqual(
             sum(
@@ -2072,7 +2089,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
 
     @patch("openwisp_radius.integrations.monitoring.tasks.reconcile_radius_traffic")
     @patch("openwisp_radius.integrations.monitoring.metrics.registration.collect")
-    def test_registration_schedule_does_not_collect_traffic(
+    def test_registration_task_does_not_reconcile_traffic(
         self, registrations, reconcile
     ):
         from ..tasks import write_user_registration_metrics
@@ -2083,7 +2100,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
 
     @patch("openwisp_radius.integrations.monitoring.tasks.reconcile_radius_traffic")
     @patch("openwisp_radius.integrations.monitoring.metrics.registration.collect")
-    def test_registration_failure_does_not_collect_traffic(
+    def test_registration_failure_does_not_reconcile_traffic(
         self, registrations, reconcile
     ):
         from ..tasks import write_user_registration_metrics
@@ -2091,6 +2108,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         registrations.side_effect = RuntimeError("Registration metrics unavailable")
         with self.assertRaisesMessage(RuntimeError, "Registration metrics unavailable"):
             write_user_registration_metrics()
+        registrations.assert_called_once_with()
         reconcile.assert_not_called()
 
     def test_cutover_preserves_unique_users_and_reports_only_new_growth_afterward(self):
@@ -2339,3 +2357,347 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         self.assertEqual(write.call_args.args[1], 0)
         self.assertEqual(write.call_args.kwargs["extra_values"]["output_octets"], 0)
         self.assertEqual(write.call_args.kwargs["check"], False)
+
+    def test_cleanup_retires_absent_group_after_reporting_remaining_growth(self):
+        self._create_device()
+        session = self._create_traffic_session(start_time=timezone.now())
+        reconcile_radius_traffic(seed=True)
+        RadiusAccounting.objects.filter(pk=session.pk).update(
+            input_octets=125,
+            output_octets=230,
+            stop_time=timezone.now() - timezone.timedelta(days=20),
+        )
+        call_command("delete_old_radacct", 10, stdout=StringIO())
+        group = (str(self.default_org.pk), self.TEST_MAC_ADDRESS)
+        reconcile_radius_traffic()
+        self.assertEqual(cache.get(RECONCILIATION_STATE_KEY)["groups"][group], (0, 0))
+        self.assertEqual(_recover_baseline(*group), (0, 0))
+        with patch(f"{ACCOUNTING_PATH}.accounting_metric") as accounting_metric:
+            reconcile_radius_traffic()
+            self.assertNotIn(group, cache.get(RECONCILIATION_STATE_KEY)["groups"])
+            cache.delete(RECONCILIATION_STATE_KEY)
+            reconcile_radius_traffic()
+        accounting_metric.assert_not_called()
+        self._create_traffic_session(
+            unique_id="new-session", input_octets=10, start_time=timezone.now()
+        )
+        with patch(f"{ACCOUNTING_PATH}.Metric.batch_write") as batch_write:
+            reconcile_radius_traffic()
+        self.assertEqual(batch_write.call_args.args[0][0][1]["value"], 10)
+
+    def test_returning_group_keeps_zero_baseline_before_checkpoint_persists(self):
+        self._create_device()
+        session = self._create_traffic_session(start_time=timezone.now())
+        reconcile_radius_traffic(seed=True)
+        RadiusAccounting.objects.filter(pk=session.pk).update(
+            input_octets=125,
+            output_octets=230,
+            stop_time=timezone.now() - timezone.timedelta(days=20),
+        )
+        call_command("delete_old_radacct", 10, stdout=StringIO())
+        group = (str(self.default_org.pk), self.TEST_MAC_ADDRESS)
+        self.assertEqual(_recover_baseline(*group), (-25, -30))
+        with patch(f"{ACCOUNTING_PATH}.Metric.batch_write") as batch_write:
+            reconcile_radius_traffic()
+            final_point = batch_write.call_args.args[0][0][1]
+            self.assertEqual(final_point["value"], 25)
+            self.assertEqual(final_point["extra_values"]["output_octets"], 30)
+            self._create_traffic_session(
+                unique_id="returning-session",
+                input_octets=10,
+                output_octets=15,
+                start_time=timezone.now(),
+            )
+            batch_write.reset_mock()
+            reconcile_radius_traffic()
+        point = batch_write.call_args.args[0][0][1]
+        self.assertEqual(point["value"], 10)
+        self.assertEqual(point["extra_values"]["output_octets"], 15)
+
+    def test_absent_group_waits_for_its_zero_checkpoint_without_repeated_writes(self):
+        self._create_device()
+        session = self._create_traffic_session(start_time=timezone.now())
+        reconcile_radius_traffic(seed=True)
+        RadiusAccounting.objects.filter(pk=session.pk).update(
+            input_octets=125,
+            stop_time=timezone.now() - timezone.timedelta(days=20),
+        )
+        call_command("delete_old_radacct", 10, stdout=StringIO())
+        group = (str(self.default_org.pk), self.TEST_MAC_ADDRESS)
+        with patch(f"{ACCOUNTING_PATH}.Metric.batch_write") as batch_write:
+            reconcile_radius_traffic()
+            final_points = batch_write.call_args.args[0]
+            self.assertEqual(
+                cache.get(RECONCILIATION_STATE_KEY)["groups"][group], (0, 0)
+            )
+            with patch(f"{ACCOUNTING_PATH}.accounting_metric") as accounting_metric:
+                reconcile_radius_traffic()
+            accounting_metric.assert_not_called()
+            self.assertEqual(
+                cache.get(RECONCILIATION_STATE_KEY)["groups"][group], (0, 0)
+            )
+        self.metric_model.batch_write(final_points)
+        with patch(f"{ACCOUNTING_PATH}.accounting_metric") as accounting_metric:
+            reconcile_radius_traffic()
+        accounting_metric.assert_not_called()
+        self.assertNotIn(group, cache.get(RECONCILIATION_STATE_KEY)["groups"])
+
+    def test_cleanup_of_returning_group_cancels_pending_retirement(self):
+        self._create_device()
+        session = self._create_traffic_session(start_time=timezone.now())
+        reconcile_radius_traffic(seed=True)
+        RadiusAccounting.objects.filter(pk=session.pk).update(
+            stop_time=timezone.now() - timezone.timedelta(days=20)
+        )
+        call_command("delete_old_radacct", 10, stdout=StringIO())
+        reconcile_radius_traffic()
+        group = (str(self.default_org.pk), self.TEST_MAC_ADDRESS)
+        self.assertEqual(_recover_baseline(*group), (0, 0))
+        returning_session = self._create_traffic_session(
+            unique_id="returning-session",
+            input_octets=10,
+            output_octets=15,
+            start_time=timezone.now(),
+        )
+        RadiusAccounting.objects.filter(pk=returning_session.pk).update(
+            stop_time=timezone.now() - timezone.timedelta(days=20)
+        )
+        with patch(f"{ACCOUNTING_PATH}.Metric.batch_write") as batch_write:
+            call_command("delete_old_radacct", 10, stdout=StringIO())
+            self.assertEqual(
+                cache.get(RECONCILIATION_STATE_KEY)["groups"][group], (-10, -15)
+            )
+            batch_write.reset_mock()
+            reconcile_radius_traffic()
+        traffic_points = [
+            options
+            for metric, options in batch_write.call_args.args[0]
+            if metric.extra_tags["accounting_organization_id"] == group[0]
+        ]
+        self.assertEqual(len(traffic_points), 1)
+        self.assertEqual(traffic_points[0]["value"], 10)
+        self.assertEqual(traffic_points[0]["extra_values"]["output_octets"], 15)
+
+    @patch(f"{ACCOUNTING_PATH}.logger.warning")
+    @patch(f"{ACCOUNTING_PATH}.Metric.batch_write")
+    @patch(f"{ACCOUNTING_PATH}._recover_baseline", side_effect=RuntimeError("offline"))
+    def test_retirement_read_failure_does_not_delay_cached_group(
+        self, recover, batch_write, warning
+    ):
+        active_device = self._create_device()
+        self._create_traffic_session(
+            input_octets=125, output_octets=230, start_time=timezone.now()
+        )
+        active_group = (str(self.default_org.pk), active_device.mac_address)
+        inactive_group = (str(self.default_org.pk), "aa:bb:cc:dd:ee:ff")
+        submitted_at = timezone.now()
+        cache.set(
+            RECONCILIATION_STATE_KEY,
+            {
+                "active": True,
+                "groups": {active_group: (100, 200), inactive_group: (0, 0)},
+                "pending_final_checkpoints": {inactive_group: submitted_at},
+                "queued": None,
+            },
+            timeout=None,
+        )
+        reconcile_radius_traffic()
+        recover.assert_called_once_with(*inactive_group, since=submitted_at)
+        warning.assert_called_once_with(
+            "Could not read RADIUS traffic checkpoint for group %s; "
+            "deferring collection.",
+            inactive_group,
+            exc_info=True,
+        )
+        batch_write.assert_called_once()
+        self.assertEqual(batch_write.call_args.args[0][0][1]["value"], 25)
+        state = cache.get(RECONCILIATION_STATE_KEY)
+        self.assertEqual(state["groups"][active_group], (125, 230))
+        self.assertEqual(state["groups"][inactive_group], (0, 0))
+        self.assertEqual(
+            state["pending_final_checkpoints"], {inactive_group: submitted_at}
+        )
+
+    @patch(f"{ACCOUNTING_PATH}.logger.warning")
+    @patch(f"{ACCOUNTING_PATH}.Metric.batch_write")
+    @patch(f"{ACCOUNTING_PATH}._recover_baseline", side_effect=RuntimeError("offline"))
+    def test_uncached_group_read_failure_does_not_delay_cached_group(
+        self, recover, batch_write, warning
+    ):
+        active_device = self._create_device()
+        new_device = self._create_device(
+            name="new-device", mac_address="aa:bb:cc:dd:ee:ff"
+        )
+        self._create_traffic_session(
+            input_octets=125, output_octets=230, start_time=timezone.now()
+        )
+        self._create_traffic_session(
+            unique_id="new-session",
+            called_station_id=new_device.mac_address,
+            start_time=timezone.now(),
+        )
+        active_group = (str(self.default_org.pk), active_device.mac_address)
+        new_group = (str(self.default_org.pk), new_device.mac_address.lower())
+        cache.set(
+            RECONCILIATION_STATE_KEY,
+            {"active": True, "groups": {active_group: (100, 200)}, "queued": None},
+            timeout=None,
+        )
+        reconcile_radius_traffic()
+        recover.assert_called_once_with(*new_group)
+        warning.assert_called_once_with(
+            "Could not read RADIUS traffic checkpoint for group %s; "
+            "deferring collection.",
+            new_group,
+            exc_info=True,
+        )
+        batch_write.assert_called_once()
+        self.assertEqual(len(batch_write.call_args.args[0]), 1)
+        self.assertEqual(batch_write.call_args.args[0][0][1]["value"], 25)
+        state = cache.get(RECONCILIATION_STATE_KEY)
+        self.assertEqual(state["groups"], {active_group: (125, 230)})
+
+    @patch(f"{ACCOUNTING_PATH}.logger.warning")
+    @patch(f"{ACCOUNTING_PATH}.Metric.batch_write")
+    @patch(f"{ACCOUNTING_PATH}._recover_baseline", side_effect=RuntimeError("offline"))
+    def test_unavailable_group_checkpoint_does_not_submit_empty_batch(
+        self, recover, batch_write, warning
+    ):
+        self._create_device()
+        self._create_traffic_session(start_time=timezone.now())
+        cache.set(
+            RECONCILIATION_STATE_KEY,
+            {"active": True, "groups": {}, "queued": None},
+            timeout=None,
+        )
+        reconcile_radius_traffic()
+        batch_write.assert_not_called()
+        self.assertEqual(cache.get(RECONCILIATION_STATE_KEY)["groups"], {})
+        warning.assert_called_once()
+
+    @patch(f"{ACCOUNTING_PATH}.logger.warning")
+    @patch(f"{ACCOUNTING_PATH}.Metric.batch_write")
+    @patch(f"{ACCOUNTING_PATH}._recover_baseline", side_effect=RuntimeError("offline"))
+    def test_initialization_read_failure_does_not_activate_collection(
+        self, recover, batch_write, warning
+    ):
+        self._create_device()
+        self._create_traffic_session(start_time=timezone.now())
+        initial_state = {"active": False, "groups": {}, "queued": None}
+        cache.set(RECONCILIATION_STATE_KEY, initial_state, timeout=None)
+        with self.assertRaisesMessage(RuntimeError, "offline"):
+            reconcile_radius_traffic(seed=True)
+        self.assertEqual(cache.get(RECONCILIATION_STATE_KEY), initial_state)
+        batch_write.assert_not_called()
+        warning.assert_not_called()
+
+    def test_gateway_traffic_catches_up_after_conversion_and_cache_loss(self):
+        gateway = self._create_device(name="gateway", mac_address="00:22:33:44:55:aa")
+        access_point = self._create_device()
+        gateway_id = gateway.mac_address.replace(":", "-").upper()
+        gateway_group = (str(gateway.organization_id), gateway.mac_address.lower())
+        with patch(
+            "openwisp_radius.settings.CALLED_STATION_IDS",
+            {gateway.organization.slug: {"unconverted_ids": [gateway_id]}},
+        ):
+            # Before conversion, the general chart has already counted this
+            # session against the gateway.
+            reconcile_radius_traffic(seed=True)
+            session = self._create_traffic_session(
+                called_station_id=gateway_id,
+                start_time=timezone.now(),
+                input_octets=10**9,
+                output_octets=2 * 10**9,
+            )
+            reconcile_radius_traffic()
+            create_general_metrics(None, None)
+            general_chart = self.chart_model.objects.get(
+                configuration="gen_rad_traffic"
+            )
+            self.assertEqual(
+                general_chart.read()["summary"], {"download": 1, "upload": 2}
+            )
+            # Conversion moves the gateway's only session to the AP. The AP
+            # gets the full session total, temporarily inflating the general chart.
+            RadiusAccounting.objects.filter(pk=session.pk).update(
+                called_station_id=access_point.mac_address,
+                input_octets=15 * 10**8,
+                output_octets=3 * 10**9,
+            )
+            reconcile_radius_traffic()
+            access_point_chart = self.chart_model.objects.get(
+                configuration="radius_traffic", metric__object_id=str(access_point.pk)
+            )
+            self.assertEqual(
+                access_point_chart.read()["summary"], {"download": 1.5, "upload": 3}
+            )
+            self.assertEqual(
+                general_chart.read()["summary"], {"download": 2.5, "upload": 5}
+            )
+            # With no gateway rows left in SQL, configuration must identify
+            # the gateway so reconciliation can recover its stored baseline.
+            cache.delete(RECONCILIATION_STATE_KEY)
+            reconcile_radius_traffic()
+            self.assertEqual(
+                cache.get(RECONCILIATION_STATE_KEY)["groups"].get(gateway_group),
+                (10**9, 2 * 10**9),
+            )
+            # Upload crosses its baseline first. Report only the excess and
+            # keep suppressing download until it reaches its own baseline.
+            next_session = self._create_traffic_session(
+                unique_id="next-gateway-session",
+                start_time=timezone.now(),
+                called_station_id=gateway_id,
+                input_octets=75 * 10**7,
+                output_octets=225 * 10**7,
+            )
+            reconcile_radius_traffic()
+            summary = general_chart.read()["summary"]
+            self.assertEqual(summary["download"], 2.5)
+            self.assertEqual(summary["upload"], 5.25)
+            # Both counters are now above their baselines. The general chart
+            # matches the AP and new gateway totals without changing the AP chart.
+            RadiusAccounting.objects.filter(pk=next_session.pk).update(
+                input_octets=125 * 10**7,
+                output_octets=25 * 10**8,
+            )
+            reconcile_radius_traffic()
+            summary = general_chart.read()["summary"]
+            self.assertEqual(summary["download"], 2.75)
+            self.assertEqual(summary["upload"], 5.5)
+            self.assertEqual(
+                access_point_chart.read()["summary"], {"download": 1.5, "upload": 3}
+            )
+
+    def test_gateway_cleanup_preserves_remaining_catch_up(self):
+        gateway = self._create_device(name="gateway", mac_address="00:22:33:44:55:aa")
+        access_point = self._create_device()
+        organization_id = str(gateway.organization_id)
+        gateway_group = (organization_id, gateway.mac_address.lower())
+        with patch(
+            "openwisp_radius.settings.CALLED_STATION_IDS",
+            {organization_id: {"unconverted_ids": [gateway.mac_address]}},
+        ):
+            reconcile_radius_traffic(seed=True)
+            session = self._create_traffic_session(
+                called_station_id=gateway.mac_address, start_time=timezone.now()
+            )
+            reconcile_radius_traffic()
+            RadiusAccounting.objects.filter(pk=session.pk).update(
+                called_station_id=access_point.mac_address
+            )
+            reconcile_radius_traffic()
+            expired_session = self._create_traffic_session(
+                unique_id="expired-gateway-session",
+                start_time=timezone.now() - timezone.timedelta(days=21),
+                called_station_id=gateway.mac_address,
+                input_octets=40,
+                output_octets=80,
+            )
+            RadiusAccounting.objects.filter(pk=expired_session.pk).update(
+                stop_time=timezone.now() - timezone.timedelta(days=20)
+            )
+            call_command("delete_old_radacct", 10, stdout=StringIO())
+            self.assertEqual(_recover_baseline(*gateway_group), (60, 120))
+            reconcile_radius_traffic()
+            self.assertEqual(_recover_baseline(*gateway_group), (60, 120))

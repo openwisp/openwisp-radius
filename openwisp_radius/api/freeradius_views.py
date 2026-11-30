@@ -476,7 +476,6 @@ class AuthorizeView(GenericAPIView, IDVerificationHelper):
     def _limit_session_timeout(self, data):
         """Apply the accounting retention ceiling to timeout replies in place.
 
-        Use <= so FreeRADIUS keeps any shorter timeout set by another policy.
         The NAS must enforce the returned timeout. Leave replies unchanged
         when accounting retention is disabled.
         """
