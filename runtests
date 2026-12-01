@@ -17,9 +17,8 @@ SAMPLE_APP=1 coverage run ./runtests.py --parallel \
   --exclude-tag=selenium_tests
 
 # Test integration with monitoring module
-MONITORING_INTEGRATION=1 coverage run runtests.py \
-  --exclude-tag=no_parallel \
-  --exclude-tag=selenium_tests
+# The runner selects only monitoring tests. Run them serially to include Selenium.
+MONITORING_INTEGRATION=1 coverage run runtests.py
 
 # Tests which cannot be run in parallel mode (eg: selenium tests)
 coverage run runtests.py --tag=no_parallel
