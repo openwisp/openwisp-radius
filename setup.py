@@ -49,7 +49,7 @@ setup(
             "openwisp-utils[rest,celery] @ "
             "https://github.com/openwisp/openwisp-utils/archive/refs/heads/1.4.tar.gz"
         ),
-        "passlib~=1.7.1",
+        "passlib~=1.9.5",
         "djangorestframework-link-header-pagination~=0.1.1",
         "weasyprint>=65,<71",
         "dj-rest-auth>=6.0,<7.3",
