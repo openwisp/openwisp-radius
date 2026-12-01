@@ -48,7 +48,9 @@ def run_full_suite():
         subprocess.run(
             ["./runtests", "--suite"] + exclude_selenium, env=sample_env, check=True
         )
-    subprocess.run(command + exclude_selenium, env=monitoring_env, check=True)
+    # The monitoring tag already selects only integration tests. Keep this
+    # run serial so it can include the monitoring Selenium tests.
+    subprocess.run(command, env=monitoring_env, check=True)
     subprocess.run(command + ["--tag=no_parallel"], env=default_env, check=True)
     subprocess.run(["coverage", "combine"], check=True)
     subprocess.run(["coverage", "xml"], check=True)
@@ -131,7 +133,8 @@ if __name__ == "__main__":
         ["--exclude-tag=no_parallel", "--exclude-tag=selenium_tests"],
         ["--tag=no_parallel"],
     )
-    if sys.argv[2:] not in allowed_suites:
+    monitoring_suite = os.environ.get("MONITORING_INTEGRATION") and not sys.argv[2:]
+    if not monitoring_suite and sys.argv[2:] not in allowed_suites:
         print("Unsupported test argument", file=sys.stderr)
         sys.exit(2)
     sys.argv.pop(1)
