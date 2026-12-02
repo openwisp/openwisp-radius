@@ -103,6 +103,37 @@ class AcctMixin(object):
 class TestFreeradiusApi(AcctMixin, ApiTokenMixin, BaseTestCase):
     _test_email = "test@openwisp.org"
 
+    @freeze_time(START_DATE)
+    def test_authorize_overlapping_traffic_counters(self):
+        with self.captureOnCommitCallbacks(execute=True):
+            user = self._get_org_user().user
+        group = user.radiususergroup_set.first().group
+        monthly_check = self._create_radius_groupcheck(
+            group=group, attribute="Max-Monthly-Session-Traffic", value="2000000000"
+        )
+        self._create_radius_accounting(
+            **dict(self._acct_initial_data, input_octets=50000, output_octets=60000),
+            username=user.username,
+            start_time=now(),
+        )
+        counters = app_settings.COUNTERS
+        for monthly_limit in (2000000000, 3000000000, 4000000000):
+            for reverse_order in (False, True):
+                with self.subTest(
+                    monthly_limit=monthly_limit, reverse_order=reverse_order
+                ):
+                    monthly_check.value = str(monthly_limit)
+                    monthly_check.save(update_fields=["value"])
+                    ordered_counters = counters[::-1] if reverse_order else counters
+                    with mock.patch.object(app_settings, "COUNTERS", ordered_counters):
+                        response = self._authorize_user(auth_header=self.auth_header)
+                    self.assertEqual(response.status_code, 200)
+                    expected = _AUTH_TYPE_ACCEPT_RESPONSE.copy()
+                    expected["CoovaChilli-Max-Total-Octets"] = (
+                        min(3000000000, monthly_limit) - 110000
+                    )
+                    self.assertEqual(response.data, expected)
+
     def test_invalid_token(self):
         self._get_org_user()
         auth_header = self.auth_header.replace(" ", "")  # removes spaces in token

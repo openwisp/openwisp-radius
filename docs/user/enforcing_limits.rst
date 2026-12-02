@@ -63,6 +63,10 @@ maintain.
 For the reasons explained above, an alternative counter feature has been
 implemented in the authorize API endpoint of OpenWISP RADIUS.
 
+When multiple counters return the same reply attribute, the smallest
+remaining allowance is used, regardless of counter order. For example,
+daily and monthly traffic limits can be combined to enforce both quotas.
+
 The default counters available are described below.
 
 ``DailyCounter``
