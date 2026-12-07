@@ -109,6 +109,23 @@ the limit has been passed.
 The reply message is configurable because it can differ from NAS to NAS,
 :ref:`radius_traffic_counter_reply_name` for more information.
 
+You can use a daily and a monthly traffic limit together. To do this, add
+both the ``Max-Daily-Session-Traffic`` and ``Max-Monthly-Session-Traffic``
+group checks to the same RADIUS group. Users are disconnected as soon as
+they reach either limit. Both limits send the remaining traffic to the NAS
+in the same reply attribute, using the lower of the two values.
+
+For example, a RADIUS group has these group checks:
+
+- **Attribute**: ``Max-Daily-Session-Traffic``, **Operator**: ``:=``,
+  **Value**: ``3000000000`` (3 GB per day)
+- **Attribute**: ``Max-Monthly-Session-Traffic``, **Operator**: ``:=``,
+  **Value**: ``10000000000`` (10 GB per month)
+
+A user who used 1 GB today and 4 GB this month can use 2 GB more today. A
+user who used 0.5 GB today and 9.5 GB this month can use only 0.5 GB more,
+because the monthly limit is reached first.
+
 ``MonthlySubscriptionTrafficCounter``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
