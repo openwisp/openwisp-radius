@@ -156,6 +156,41 @@ using the batch add users feature using the prefix.
 
 The value should be the absolute path to the template of the PDF.
 
+.. _radius_accounting_retention_days:
+
+``OPENWISP_RADIUS_ACCOUNTING_RETENTION_DAYS``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**Default**: ``365``
+
+Controls how long closed RADIUS sessions are kept and the maximum duration
+of new sessions. Keeping these limits together helps ensure that sessions
+finish before their accounting records become eligible for cleanup, so
+traffic reporting remains accurate.
+
+Keep the default unless your deployment needs a different retention period
+or sessions lasting longer than one year. For example, to keep closed
+sessions for 90 days and limit new sessions to that duration:
+
+.. code-block:: python
+
+    OPENWISP_RADIUS_ACCOUNTING_RETENTION_DAYS = 90
+
+The :ref:`delete_old_radacct <radius_delete_old_radacct>` command and
+scheduled task use this setting when no retention argument is supplied.
+Existing explicit arguments remain supported and take precedence for
+cleanup only. To use the same period for cleanup and session limits, move
+the argument into this setting and remove it from the schedule.
+
+New sessions are limited to this duration even if no RADIUS group timeout
+is configured. Your NAS must enforce the timeout; existing sessions are
+not affected. Before lowering the value, shorten any group session
+timeouts that exceed the new limit.
+
+Set it to ``None`` to disable both the default cleanup and the
+retention-based session limit. Cleanup with an explicit argument still
+works.
+
 ``OPENWISP_RADIUS_EXTRA_NAS_TYPES``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
