@@ -163,41 +163,33 @@ The value should be the absolute path to the template of the PDF.
 
 **Default**: ``365``
 
-Number of days to keep closed RADIUS sessions. The
-:ref:`delete_old_radacct <radius_delete_old_radacct>` command and
-scheduled task remove sessions that ended before this period.
+Controls how long closed RADIUS sessions are kept and the maximum duration
+of new sessions. Keeping these limits together helps ensure that sessions
+finish before their accounting records become eligible for cleanup, so
+traffic reporting remains accurate.
 
-For example, set it to ``90`` to keep closed sessions for 90 days:
+Keep the default unless your deployment needs a different retention period
+or sessions lasting longer than one year. For example, to keep closed
+sessions for 90 days and limit new sessions to that duration:
 
 .. code-block:: python
 
     OPENWISP_RADIUS_ACCOUNTING_RETENTION_DAYS = 90
 
-Set it to ``None`` to disable the default cleanup and session timeout. An
-explicit retention argument overrides this setting. Move any retention
-argument from the scheduled task into this setting and remove it from the
-schedule.
+The :ref:`delete_old_radacct <radius_delete_old_radacct>` command and
+scheduled task use this setting when no retention argument is supplied.
+Existing explicit arguments remain supported and take precedence for
+cleanup only. To use the same period for cleanup and session limits, move
+the argument into this setting and remove it from the schedule.
 
-OpenWISP includes this duration as a session timeout ceiling in new
-authorization replies. The NAS must enforce timeouts. Changes do not
-affect existing sessions. The timeout is capped at the RADIUS attribute
-maximum of ``4,294,967,295`` seconds.
+New sessions are limited to this duration even if no RADIUS group timeout
+is configured. Your NAS must enforce the timeout; existing sessions are
+not affected. Before lowering the value, shorten any group session
+timeouts that exceed the new limit.
 
-Before lowering retention, run the database checks with the proposed
-setting against each deployment database:
-
-.. code-block:: shell
-
-    ./manage.py check --database default
-
-Replace ``default`` with the database alias used by the deployment.
-``openwisp_radius.E001`` reports saved group ``Session-Timeout`` and
-``reply:Session-Timeout`` values outside the allowed range, from zero to
-the retention limit (capped at the RADIUS attribute maximum). It also
-rejects non-integer values, including legacy expressions. Each error
-identifies the organization, group, database, and conflicting value.
-Shorten the group timeout or retain the previous retention setting before
-applying the change.
+Set it to ``None`` to disable both the default cleanup and the
+retention-based session limit. Cleanup with an explicit argument still
+works.
 
 ``OPENWISP_RADIUS_EXTRA_NAS_TYPES``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

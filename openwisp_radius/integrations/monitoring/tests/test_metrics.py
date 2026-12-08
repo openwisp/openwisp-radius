@@ -1528,7 +1528,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         self.assertEqual(batch_write.call_args.args[0][0][1]["value"], 20)
 
     def setUp(self):
-        cache.delete(RECONCILIATION_STATE_KEY)
+        cache.clear()
         super().setUp()
 
     def test_hourly_points_preserve_device_general_and_location_charts(self):
@@ -2154,11 +2154,27 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             }
             for number in range(101)
         ]
+
+        def traffic_point(group, *args, **kwargs):
+            return None, {"group": group}
+
         with patch(f"{ACCOUNTING_PATH}._accounting_totals", return_value=iter(rows)):
-            with patch(f"{ACCOUNTING_PATH}._traffic_point", return_value=(None, {})):
+            with patch(f"{ACCOUNTING_PATH}._traffic_point", side_effect=traffic_point):
                 initialize_traffic(RadiusAccounting.objects.all())
         self.assertEqual(
             [len(call.args[0]) for call in batch_write.call_args_list], [100, 1]
+        )
+        submitted_groups = [
+            options["group"]
+            for call in batch_write.call_args_list
+            for metric, options in call.args[0]
+        ]
+        self.assertCountEqual(
+            submitted_groups,
+            [
+                (str(row["organization_id"]), row["clean_called_station_id"])
+                for row in rows
+            ],
         )
 
     def test_empty_cutover_counts_first_session_after_cache_loss(self):
@@ -2365,9 +2381,19 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             self.assertEqual(
                 cache.get(RECONCILIATION_STATE_KEY)["groups"][group], (0, 0)
             )
+            batch_write.reset_mock()
             with patch(f"{ACCOUNTING_PATH}.accounting_metric") as accounting_metric:
                 reconcile_radius_traffic()
             accounting_metric.assert_not_called()
+            submitted_groups = [
+                (
+                    metric.extra_tags["accounting_organization_id"],
+                    metric.extra_tags["called_station_id"],
+                )
+                for call in batch_write.call_args_list
+                for metric, options in call.args[0]
+            ]
+            self.assertNotIn(group, submitted_groups)
             self.assertEqual(
                 cache.get(RECONCILIATION_STATE_KEY)["groups"][group], (0, 0)
             )

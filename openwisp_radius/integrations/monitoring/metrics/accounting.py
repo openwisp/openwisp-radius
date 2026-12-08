@@ -415,12 +415,12 @@ def reconcile(seed=False):
             batch = list(islice(remaining_groups, 1000))
             if not batch:
                 break
-            points, observed, final_checkpoints = _prepare_traffic_batch(
+            points, updated_baselines, final_checkpoints = _prepare_traffic_batch(
                 batch, totals, state["groups"], gateways, initializing
             )
             if not points:
                 continue
-            state["groups"].update(observed)
+            state["groups"].update(updated_baselines)
             pending_final_checkpoints.update(final_checkpoints)
             if pending_final_checkpoints:
                 state["pending_final_checkpoints"] = pending_final_checkpoints
@@ -464,7 +464,7 @@ def _prepare_traffic_batch(batch, totals, baselines, gateways, initializing):
     cannot mark traffic as reported when the batch was never submitted.
     """
     points = []
-    observed = {}
+    updated_baselines = {}
     final_checkpoints = {}
     for group in batch:
         current = totals.get(group, (0, 0))
@@ -498,17 +498,22 @@ def _prepare_traffic_batch(batch, totals, baselines, gateways, initializing):
             # Only new traffic on this gateway can offset the overcount,
             # and it cannot correct earlier daily bars. Counter resets
             # look like conversion and can suppress legitimate traffic.
-            baseline = tuple(map(max, previous, current))
+            previous_input, previous_output = previous
+            current_input, current_output = current
+            baseline = (
+                max(previous_input, current_input),
+                max(previous_output, current_output),
+            )
         delta = _traffic_delta(group, previous, baseline)
         metric, write_options = _traffic_point(
             group, baseline, delta, timezone.now(), check=not initializing
         )
         metric.write(**write_options, write=False)
-        observed[group] = baseline
+        updated_baselines[group] = baseline
         points.append((metric, write_options))
         if is_absent and (not is_gateway or baseline == (0, 0)):
             final_checkpoints[group] = write_options["time"]
-    return points, observed, final_checkpoints
+    return points, updated_baselines, final_checkpoints
 
 
 def _gateway_groups():

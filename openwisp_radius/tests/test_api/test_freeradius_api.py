@@ -2223,6 +2223,24 @@ class TestTransactionFreeradiusApi(
             response.data["reply:Session-Timeout"], {"op": "<=", "value": 3600}
         )
 
+        with self.subTest("saved qualified timeout is capped after retention drops"):
+            reply.value = "86401"
+            reply.save()
+            response = self._authorize_user(auth_header=self.auth_header)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                response.data["reply:Session-Timeout"], {"op": "<=", "value": 86400}
+            )
+
+        with self.subTest("saved unqualified timeout is capped after retention drops"):
+            reply.attribute = "Session-Timeout"
+            reply.save()
+            response = self._authorize_user(auth_header=self.auth_header)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                response.data["Session-Timeout"], {"op": "<=", "value": 86400}
+            )
+
     @mock.patch.object(app_settings, "COUNTERS", [])
     @mock.patch.object(app_settings, "ACCOUNTING_RETENTION_DAYS", 1)
     def test_retention_preserves_legacy_dynamic_timeout_for_freeradius(self):
