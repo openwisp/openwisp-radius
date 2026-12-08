@@ -92,6 +92,24 @@ class TestIntegrations(TestOrganizationMixin, TestCase):
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.content, b"logged in")
 
+        with self.subTest("iframe ignores malformed redirurl"):
+            response = self.client.post(
+                url,
+                {"redirurl": "http://[::1"},
+                HTTP_SEC_FETCH_DEST="iframe",
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.content, b"logged in")
+
+        with self.subTest("malformed top-level redirurl uses text response"):
+            response = self.client.post(
+                url,
+                {"redirurl": "http://[::1"},
+                HTTP_SEC_FETCH_DEST="document",
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.content, b"logged in")
+
         with self.subTest("unsafe redirurl is ignored"):
             for redirurl in ["javascript:alert(1)", "/default/status", "//evil.com"]:
                 response = self.client.post(
@@ -126,6 +144,24 @@ class TestIntegrations(TestOrganizationMixin, TestCase):
         with self.subTest("unsafe redirurl is ignored"):
             response = self.client.post(
                 url, {"redirurl": "javascript:alert(1)"}, HTTP_SEC_FETCH_DEST="document"
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.content, b"logged out in")
+
+        with self.subTest("iframe ignores malformed redirurl"):
+            response = self.client.post(
+                url,
+                {"redirurl": "http://[::1"},
+                HTTP_SEC_FETCH_DEST="iframe",
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.content, b"logged out in")
+
+        with self.subTest("malformed top-level redirurl uses text response"):
+            response = self.client.post(
+                url,
+                {"redirurl": "http://[::1"},
+                HTTP_SEC_FETCH_DEST="document",
             )
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.content, b"logged out in")

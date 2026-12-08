@@ -35,13 +35,14 @@ def captive_portal_response(request, text):
     Mimics real captive portals by redirecting to "redirurl", but only
     for top-level navigations: iframe consumers expect the plain text.
     """
+    if request.headers.get("Sec-Fetch-Dest") != "document":
+        return HttpResponse(text)
     redirurl = request.POST.get("redirurl", "")
-    parsed = urlparse(redirurl)
-    if (
-        request.headers.get("Sec-Fetch-Dest") == "document"
-        and parsed.scheme in ("http", "https")
-        and parsed.netloc
-    ):
+    try:
+        parsed = urlparse(redirurl)
+    except ValueError:
+        return HttpResponse(text)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
         return HttpResponseRedirect(redirurl)
     return HttpResponse(text)
 
