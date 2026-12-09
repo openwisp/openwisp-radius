@@ -323,6 +323,11 @@ It should contain configuration in following format:
         }
     }
 
+The entries in ``unconverted_ids`` can be written in any of the MAC
+formats accepted for ``Called-Station-Id`` (colon, hyphen or dot
+separated); they are normalized before being compared with the stored
+value.
+
 ``OPENWISP_RADIUS_CONVERT_CALLED_STATION_ON_CREATE``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -675,7 +680,8 @@ organization radius settings section of the admin interface.
 
 Indicates whether MAC address roaming is supported. When this setting is
 enabled (i.e. ``True``), MAC address roaming is enabled for all
-organizations.
+organizations. MAC addresses with open sessions in more than one
+organization are not roamed.
 
 **This setting can be overridden in individual organizations via the admin
 interface**, by going to *Organizations* then edit a specific organization
