@@ -350,14 +350,24 @@ def _traffic_point(group, total, delta, timestamp, check=True):
     organization_id, called_station_id = group
     input_total, output_total = total
     input_delta, output_delta = delta
-    metric = accounting_metric(
-        organization_id,
-        called_station_id,
-        {
-            "organization_id": organization_id,
-            "accounting_organization_id": organization_id,
-            "called_station_id": called_station_id,
-        },
+    extra_tags = {
+        "organization_id": organization_id,
+        "accounting_organization_id": organization_id,
+        "called_station_id": called_station_id,
+    }
+    chart_metric = accounting_metric(organization_id, called_station_id, extra_tags)
+    # Monitoring treats points with content_type and object_id as device
+    # reports, even when the server writes them for an offline device.
+    # Alternate tags let its traffic chart find these points without
+    # falsely marking the device as active.
+    if chart_metric.object_id:
+        extra_tags["source_object_id"] = str(chart_metric.object_id)
+        extra_tags["source_content_type"] = chart_metric.content_type_key
+    metric = Metric(
+        key=chart_metric.key,
+        configuration=chart_metric.configuration,
+        field_name=chart_metric.field_name,
+        extra_tags=extra_tags,
     )
     return metric, {
         "value": input_delta,
