@@ -33,6 +33,8 @@ of days:
 
     ./manage.py delete_old_radacct 365
 
+Existing command invocations and scheduled tasks with an explicit number
+of days continue to use that value, even when it differs from the setting.
 The override does not change the session duration limit. To keep cleanup
 and session limits consistent, configure the retention setting instead.
 

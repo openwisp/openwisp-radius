@@ -38,7 +38,8 @@ class Command(BaseCommand):
             "--end",
             help=(
                 "Only process sessions with stop_time lower than or equal "
-                "to this date."
+                "to this date. When using --commit, this date must be strictly "
+                "before hourly traffic cutover, even if no checkpoint is readable."
             ),
         )
         parser.add_argument(

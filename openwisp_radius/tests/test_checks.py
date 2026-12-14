@@ -133,8 +133,31 @@ class TestChecks(TestCase):
             group=group, attribute="Session-Timeout", value="86401"
         )
         with patch("openwisp_radius.settings.ACCOUNTING_RETENTION_DAYS", 1):
-            with self.assertRaises(ValidationError):
+
+            with self.subTest("timeout above retention is rejected"):
+                with self.assertRaises(ValidationError) as error:
+                    reply.full_clean()
+                self.assertIn("value", error.exception.message_dict)
+
+            with self.subTest("zero timeout is accepted"):
+                reply.value = "0"
                 reply.full_clean()
+
+            with self.subTest("timeout equal to retention is accepted"):
+                reply.value = "86400"
+                reply.full_clean()
+
+            with self.subTest("negative timeout is rejected"):
+                reply.value = "-1"
+                with self.assertRaises(ValidationError) as error:
+                    reply.full_clean()
+                self.assertIn("value", error.exception.message_dict)
+
+            with self.subTest("non-integer timeout is rejected"):
+                reply.value = "not-an-integer"
+                with self.assertRaises(ValidationError) as error:
+                    reply.full_clean()
+                self.assertIn("value", error.exception.message_dict)
 
     def test_database_check_reports_saved_timeout_exceeding_retention(self):
         group = load_model("RadiusGroup").objects.first()

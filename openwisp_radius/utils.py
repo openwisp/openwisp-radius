@@ -402,7 +402,8 @@ def _get_reply_value(data, reply_name):
         int or float: Reply value as integer, or math.inf if conversion fails
     """
     reply_entry = data.get(reply_name, {})
-    value = reply_entry.get("value")
+    # Group replies are dictionaries, but earlier counters store plain values.
+    value = reply_entry.get("value") if isinstance(reply_entry, dict) else reply_entry
     if value is None:
         return math.inf
     try:

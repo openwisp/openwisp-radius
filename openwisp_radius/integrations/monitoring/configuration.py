@@ -223,13 +223,16 @@ RADIUS_METRICS = {
                 ],
                 "unit": "adaptive_prefix+B",
                 "order": 221,
+                # Include old device-tagged points and detached traffic points.
                 "query": {
                     "influxdb": (
                         "SELECT SUM(output_octets) / 1000000000 AS upload, "
                         "SUM(input_octets) / 1000000000 AS download FROM {key} "
                         "WHERE time >= '{time}' {end_date} "
-                        "AND content_type = '{content_type}' "
-                        "AND object_id = '{object_id}' "
+                        "AND ((content_type = '{content_type}' "
+                        "AND object_id = '{object_id}') "
+                        "OR (source_content_type = '{content_type}' "
+                        "AND source_object_id = '{object_id}')) "
                         "GROUP BY time(1d)"
                     ),
                     "influxdb2": _flux_traffic(_flux_object_filters),

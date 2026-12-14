@@ -27,6 +27,8 @@ from .mixins import CreateDeviceMonitoringMixin
 # Discovery imports tests before filtering tags, but tasks require Monitoring models.
 MONITORING_INSTALLED = apps.is_installed("openwisp_radius.integrations.monitoring")
 if MONITORING_INSTALLED:
+    from openwisp_monitoring.check.classes.data_collected import DataCollected
+
     from ..metrics.accounting import (
         RECONCILIATION_LOCK_KEY,
         RECONCILIATION_STATE_KEY,
@@ -36,6 +38,7 @@ if MONITORING_INSTALLED:
         _recover_baseline,
         _traffic_delta,
         _traffic_point,
+        initialize_traffic,
     )
     from ..tasks import post_save_radiusaccounting, reconcile_radius_traffic
 
@@ -1574,7 +1577,11 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             reconcile_radius_traffic()
         metric, options = batch_write.call_args.args[0][0]
         self.assertEqual(options["value"], 25)
-        self.assertEqual(metric.object_id, str(device.pk))
+        self.assertEqual(metric.object_id, None)
+        self.assertEqual(
+            metric.extra_tags["source_object_id"],
+            str(device.pk),
+        )
 
     @patch(f"{ACCOUNTING_PATH}.Metric.batch_write")
     def test_cleanup_keeps_reopened_session(self, batch_write):
@@ -1593,7 +1600,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         self.assertEqual(batch_write.call_args.args[0][0][1]["value"], 20)
 
     def setUp(self):
-        cache.delete(RECONCILIATION_STATE_KEY)
+        cache.clear()
         super().setUp()
 
     def test_hourly_points_preserve_device_general_and_location_charts(self):
@@ -1627,7 +1634,13 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             object_id=str(device.pk),
             extra_tags__location_id=str(current_location.pk),
         )
-        points = metric.read(fields=["input_octets", "baseline_input"])
+        points = metric.read(
+            fields=["input_octets", "baseline_input"],
+            tags={
+                "source_object_id": str(device.pk),
+                "location_id": str(current_location.pk),
+            },
+        )
         self.assertEqual(len(points), 1)
         self.assertEqual(points[0]["input_octets"], 3 * 10**9)
         self.assertEqual(points[0]["baseline_input"], 6 * 10**9)
@@ -1683,9 +1696,14 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         }
         own_metric, own_options = points[str(self.default_org.pk)]
         unmatched_metric, unmatched_options = points[str(other_org.pk)]
-        self.assertEqual(own_metric.object_id, str(device.pk))
+        self.assertEqual(own_metric.object_id, None)
+        self.assertEqual(
+            own_metric.extra_tags["source_object_id"],
+            str(device.pk),
+        )
         self.assertEqual(own_options["value"], 10)
         self.assertEqual(unmatched_metric.object_id, None)
+        self.assertNotIn("source_object_id", unmatched_metric.extra_tags)
         self.assertEqual(unmatched_options["value"], 20)
         RadiusAccounting.objects.filter(pk=shared_session.pk).update(input_octets=135)
         batch_write.reset_mock()
@@ -1697,7 +1715,11 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             for point in call.args[0]
         }
         shared_metric, shared_options = points[str(other_org.pk)]
-        self.assertEqual(shared_metric.object_id, str(device.pk))
+        self.assertEqual(shared_metric.object_id, None)
+        self.assertEqual(
+            shared_metric.extra_tags["source_object_id"],
+            str(device.pk),
+        )
         self.assertEqual(shared_options["value"], 15)
         self.assertEqual(shared_metric.extra_tags["organization_id"], str(other_org.pk))
 
@@ -2154,7 +2176,11 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             object_id=str(device.pk), extra_tags__accounting_organization_id=group[0]
         )
         fields = ["input_octets", "output_octets", "baseline_input", "baseline_output"]
-        (opening_point,) = metric.read(fields=fields)
+        tags = {
+            "accounting_organization_id": group[0],
+            "called_station_id": group[1],
+        }
+        (opening_point,) = metric.read(fields=fields, tags=tags)
         self.assertEqual(
             {field: opening_point[field] for field in fields},
             {
@@ -2174,7 +2200,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             input_octets=7 * 10**9, output_octets=10**9, update_time=timezone.now()
         )
         reconcile_radius_traffic()
-        latest_point = metric.read(fields=fields, order="-time", limit=1)[0]
+        latest_point = metric.read(fields=fields, tags=tags, order="-time", limit=1)[0]
         self.assertEqual(latest_point["input_octets"], 2 * 10**9)
         self.assertEqual(latest_point["output_octets"], 10**9)
 
@@ -2219,11 +2245,27 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             }
             for number in range(101)
         ]
+
+        def traffic_point(group, *args, **kwargs):
+            return None, {"group": group}
+
         with patch(f"{ACCOUNTING_PATH}._accounting_totals", return_value=iter(rows)):
-            with patch(f"{ACCOUNTING_PATH}._traffic_point", return_value=(None, {})):
+            with patch(f"{ACCOUNTING_PATH}._traffic_point", side_effect=traffic_point):
                 initialize_traffic(RadiusAccounting.objects.all())
         self.assertEqual(
             [len(call.args[0]) for call in batch_write.call_args_list], [100, 1]
+        )
+        submitted_groups = [
+            options["group"]
+            for call in batch_write.call_args_list
+            for metric, options in call.args[0]
+        ]
+        self.assertCountEqual(
+            submitted_groups,
+            [
+                (str(row["organization_id"]), row["clean_called_station_id"])
+                for row in rows
+            ],
         )
 
     def test_empty_cutover_counts_first_session_after_cache_loss(self):
@@ -2287,7 +2329,11 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         self._create_traffic_session(start_time=timezone.now())
         reconcile_radius_traffic(seed=True)
         metric = batch_write.call_args.args[0][0][0]
-        self.assertEqual(metric.object_id, str(device.pk))
+        self.assertEqual(metric.object_id, None)
+        self.assertEqual(
+            metric.extra_tags["source_object_id"],
+            str(device.pk),
+        )
 
     @patch(f"{ACCOUNTING_PATH}.Metric.batch_write")
     @patch.object(monitoring_settings, "SHARED_ACCOUNTING", True)
@@ -2430,9 +2476,19 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             self.assertEqual(
                 cache.get(RECONCILIATION_STATE_KEY)["groups"][group], (0, 0)
             )
+            batch_write.reset_mock()
             with patch(f"{ACCOUNTING_PATH}.accounting_metric") as accounting_metric:
                 reconcile_radius_traffic()
             accounting_metric.assert_not_called()
+            submitted_groups = [
+                (
+                    metric.extra_tags["accounting_organization_id"],
+                    metric.extra_tags["called_station_id"],
+                )
+                for call in batch_write.call_args_list
+                for metric, options in call.args[0]
+            ]
+            self.assertNotIn(group, submitted_groups)
             self.assertEqual(
                 cache.get(RECONCILIATION_STATE_KEY)["groups"][group], (0, 0)
             )
@@ -2701,3 +2757,241 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             self.assertEqual(_recover_baseline(*gateway_group), (60, 120))
             reconcile_radius_traffic()
             self.assertEqual(_recover_baseline(*gateway_group), (60, 120))
+
+    def test_server_checkpoints_do_not_count_as_device_reports(self):
+        device = self._create_device()
+        session = self._create_traffic_session(start_time=timezone.now())
+        check = load_model("check", "Check")(content_object=device)
+        data_collected = DataCollected(check, params={})
+        reconcile_radius_traffic(seed=True)
+
+        with self.subTest("unchanged traffic does not refresh device activity"):
+            reconcile_radius_traffic()
+            self.assertEqual(
+                data_collected.check(store=False),
+                {"data_collected": 0},
+                "A server-generated zero checkpoint is not a device report.",
+            )
+
+        with self.subTest("delayed traffic does not refresh device activity"):
+            RadiusAccounting.objects.filter(pk=session.pk).update(input_octets=130)
+            reconcile_radius_traffic()
+            self.assertEqual(
+                data_collected.check(store=False),
+                {"data_collected": 0},
+                "Collecting previously unreported bytes is not a device report.",
+            )
+
+        with self.subTest("a recent device report still counts"):
+            metric = self.metric_model(
+                name="Memory",
+                configuration="memory",
+                content_object=device,
+            )
+            metric.full_clean()
+            metric.save()
+            metric.write(50)
+            self.assertEqual(data_collected.check(store=False), {"data_collected": 1})
+
+    def test_device_chart_includes_legacy_and_detached_traffic(self):
+        """Existing charts show both old device points and detached checkpoints."""
+        device = self._create_device()
+        legacy = self.metric_model(
+            name="RADIUS Accounting",
+            key="radius_acc",
+            configuration="radius_acc",
+            content_object=device,
+            extra_tags={
+                "organization_id": str(device.organization_id),
+                "called_station_id": device.mac_address,
+            },
+        )
+        legacy.full_clean()
+        legacy.save()
+        legacy.write(
+            10**9,
+            extra_values={"output_octets": 2 * 10**9},
+            time=timezone.now() - timezone.timedelta(hours=1),
+            check=False,
+        )
+        chart = self.chart_model(metric=legacy, configuration="radius_traffic")
+        chart.full_clean()
+        chart.save()
+        org2 = self._create_org(name="legacy-gateway-organization")
+        device2 = self._create_device(organization=org2)
+        other_legacy = self.metric_model(
+            key="radius_acc",
+            configuration="radius_acc",
+            content_object=device2,
+        )
+        other_legacy.full_clean()
+        other_legacy.write(
+            7 * 10**9, extra_values={"output_octets": 8 * 10**9}, check=False
+        )
+        self.assertEqual(
+            chart.read()["summary"],
+            {"download": 1, "upload": 2},
+            "A device chart must not select another device's legacy points.",
+        )
+        group = (str(device.organization_id), device.mac_address)
+        detached, options = _traffic_point(
+            group=group,
+            total=(4 * 10**9, 6 * 10**9),
+            delta=(3 * 10**9, 4 * 10**9),
+            timestamp=timezone.now(),
+        )
+        detached.write(**options)
+        chart.refresh_from_db()
+        self.assertEqual(chart.metric_id, legacy.pk)
+        self.assertEqual(chart.read()["summary"], {"download": 4, "upload": 6})
+
+    def test_detached_charts_isolate_gateways_with_the_same_mac(self):
+        device1 = self._create_device()
+        org2 = self._create_org(name="second-gateway-organization")
+        device2 = self._create_device(organization=org2)
+        session1 = self._create_traffic_session(start_time=timezone.now())
+        session2 = self._create_traffic_session(
+            unique_id="second-gateway-session",
+            organization=org2,
+            start_time=timezone.now(),
+        )
+        reconcile_radius_traffic(seed=True)
+        RadiusAccounting.objects.filter(pk=session1.pk).update(input_octets=10**9 + 100)
+        RadiusAccounting.objects.filter(pk=session2.pk).update(
+            input_octets=2 * 10**9 + 100
+        )
+        reconcile_radius_traffic()
+        chart1 = self.chart_model.objects.get(
+            configuration="radius_traffic", metric__object_id=str(device1.pk)
+        )
+        chart2 = self.chart_model.objects.get(
+            configuration="radius_traffic", metric__object_id=str(device2.pk)
+        )
+        self.assertEqual(chart1.read()["summary"]["download"], 1)
+        self.assertEqual(chart2.read()["summary"]["download"], 2)
+
+    @patch.object(monitoring_settings, "SHARED_ACCOUNTING", True)
+    def test_detached_chart_includes_multiple_accounting_organizations(self):
+        device = self._create_device()
+        org2 = self._create_org(name="shared-accounting-organization")
+        own_session = self._create_traffic_session(start_time=timezone.now())
+        shared_session = self._create_traffic_session(
+            unique_id="shared-gateway-session",
+            organization=org2,
+            start_time=timezone.now(),
+        )
+        reconcile_radius_traffic(seed=True)
+        RadiusAccounting.objects.filter(pk=own_session.pk).update(
+            input_octets=10**9 + 100
+        )
+        RadiusAccounting.objects.filter(pk=shared_session.pk).update(
+            input_octets=2 * 10**9 + 100
+        )
+        reconcile_radius_traffic()
+        chart = self.chart_model.objects.get(
+            configuration="radius_traffic", metric__object_id=str(device.pk)
+        )
+        self.assertEqual(chart.read()["summary"]["download"], 3)
+        self.assertEqual(
+            _recover_baseline(str(device.organization_id), device.mac_address),
+            (10**9 + 100, 200),
+        )
+        self.assertEqual(
+            _recover_baseline(str(org2.pk), device.mac_address),
+            (2 * 10**9 + 100, 200),
+        )
+
+    def test_upgrade_retries_legacy_points_without_changing_their_identity(self):
+        device = self._create_device()
+        group = (str(device.organization_id), device.mac_address)
+        session = self._create_traffic_session(
+            start_time=timezone.now(), input_octets=10**9, output_octets=2 * 10**9
+        )
+        legacy = self.metric_model(
+            name="RADIUS Accounting",
+            key="radius_acc",
+            configuration="radius_acc",
+            content_object=device,
+            extra_tags={
+                "accounting_organization_id": group[0],
+                "organization_id": group[0],
+                "called_station_id": group[1],
+            },
+        )
+        legacy.full_clean()
+        legacy.save()
+        options = {
+            "value": 10**9,
+            "time": timezone.now() - timezone.timedelta(minutes=1),
+            "check": False,
+            "extra_values": {
+                "output_octets": 2 * 10**9,
+                "baseline_input": 10**9,
+                "baseline_output": 2 * 10**9,
+            },
+        }
+        # A submitted point can remain queued if the batch submission failed later.
+        legacy.write(**options)
+        cache.set(
+            RECONCILIATION_STATE_KEY,
+            {
+                "active": True,
+                "groups": {group: (10**9, 2 * 10**9)},
+                "queued": [(legacy, options)],
+            },
+            timeout=None,
+        )
+        with patch.object(
+            self.metric_model, "batch_write", wraps=self.metric_model.batch_write
+        ) as batch_write:
+            reconcile_radius_traffic()
+        retried_metric, retried_options = batch_write.call_args_list[0].args[0][0]
+        self.assertEqual(retried_metric.tags, legacy.tags)
+        self.assertEqual(retried_options, options)
+        new_metric = batch_write.call_args_list[1].args[0][0][0]
+        self.assertEqual(new_metric.object_id, None)
+        self.assertEqual(cache.get(RECONCILIATION_STATE_KEY)["queued"], None)
+        chart = self.chart_model.objects.get(
+            configuration="radius_traffic", metric__object_id=str(device.pk)
+        )
+        self.assertEqual(chart.read()["summary"], {"download": 1, "upload": 2})
+
+        cache.delete(RECONCILIATION_STATE_KEY)
+        RadiusAccounting.objects.filter(pk=session.pk).update(input_octets=10**9 + 25)
+        with patch.object(self.metric_model, "batch_write") as batch_write:
+            reconcile_radius_traffic()
+        self.assertEqual(batch_write.call_args.args[0][0][1]["value"], 25)
+
+    def test_cutover_and_cleanup_checkpoints_do_not_report_device_activity(self):
+        device = self._create_device()
+        session = self._create_traffic_session(
+            start_time=timezone.now() - timezone.timedelta(days=21)
+        )
+        check = load_model("check", "Check")(content_object=device)
+        data_collected = DataCollected(check, params={})
+
+        with self.subTest("cutover reports open traffic without device activity"):
+            initialize_traffic(RadiusAccounting.objects.all())
+            self.assertEqual(data_collected.check(store=False), {"data_collected": 0})
+            self.assertEqual(
+                _recover_baseline(str(device.organization_id), device.mac_address),
+                (100, 200),
+            )
+
+        with self.subTest("cleanup preserves a detached zero baseline"):
+            RadiusAccounting.objects.filter(pk=session.pk).update(
+                stop_time=timezone.now() - timezone.timedelta(days=20)
+            )
+            output = StringIO()
+            call_command("delete_old_radacct", 10, stdout=output)
+            self.assertEqual(
+                output.getvalue().strip(), "Deleted sessions older than 10 days"
+            )
+            self.assertEqual(
+                RadiusAccounting.objects.filter(pk=session.pk).exists(), False
+            )
+            self.assertEqual(data_collected.check(store=False), {"data_collected": 0})
+            self.assertEqual(
+                _recover_baseline(str(device.organization_id), device.mac_address),
+                (0, 0),
+            )
