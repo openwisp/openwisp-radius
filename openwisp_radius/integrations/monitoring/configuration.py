@@ -70,6 +70,12 @@ total_user_singups_chart_config["label"] = _("Total Registered Users")
 total_user_singups_chart_config["filter__all__"] = True
 total_user_singups_chart_config["order"] = 241
 
+DEVICE_ACCOUNTING_FILTER = (
+    "AND ((content_type = '{content_type}' AND object_id = '{object_id}') "
+    "OR (source_content_type = '{content_type}' "
+    "AND source_object_id = '{object_id}')) "
+)
+
 
 RADIUS_METRICS = {
     "user_signups": {
@@ -123,17 +129,14 @@ RADIUS_METRICS = {
                 ],
                 "unit": "adaptive_prefix+B",
                 "order": 221,
-                # Include old device-tagged points and detached traffic points.
+                # Include old device-tagged points and detached accounting points.
                 "query": {
                     "influxdb": (
                         "SELECT SUM(output_octets) / 1000000000 AS upload, "
                         "SUM(input_octets) / 1000000000 AS download FROM {key} "
                         "WHERE time >= '{time}' {end_date} "
-                        "AND ((content_type = '{content_type}' "
-                        "AND object_id = '{object_id}') "
-                        "OR (source_content_type = '{content_type}' "
-                        "AND source_object_id = '{object_id}')) "
-                        "GROUP BY time(1d)"
+                        + DEVICE_ACCOUNTING_FILTER
+                        + "GROUP BY time(1d)"
                     )
                 },
                 "colors": [
@@ -161,9 +164,8 @@ RADIUS_METRICS = {
                     "influxdb": (
                         "SELECT COUNT(DISTINCT(username)) FROM {key} "
                         "WHERE time >= '{time}' {end_date} "
-                        "AND content_type = '{content_type}' "
-                        "AND object_id = '{object_id}' "
-                        "GROUP by time(1d), method"
+                        + DEVICE_ACCOUNTING_FILTER
+                        + "GROUP by time(1d), method"
                     )
                 },
                 "query_default_param": {

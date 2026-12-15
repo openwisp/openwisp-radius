@@ -8,6 +8,7 @@ from django.core.cache import cache
 from django.core.management import CommandError, call_command
 from django.test import tag
 from django.utils import timezone
+from freezegun import freeze_time
 from swapper import load_model
 
 from openwisp_radius.integrations.monitoring.tests.mixins import (
@@ -60,6 +61,8 @@ class TestRebuildRadiusAccountingMetrics(
         )
         options.update(kwargs)
         stop_time = options.pop("stop_time", timezone.now())
+        if "start_time" not in kwargs:
+            options["start_time"] = stop_time - timezone.timedelta(hours=1)
         terminate_cause = options.pop("terminate_cause", "NAS-Reboot")
         session = self._create_radius_accounting(**options)
         RadiusAccounting.objects.filter(pk=session.pk).update(
@@ -138,6 +141,7 @@ class TestRebuildRadiusAccountingMetrics(
         )
 
     @patch("logging.Logger.warning")
+    @freeze_time()
     def test_rebuild_radius_accounting_metrics_nas_reboot_filter(self, *args):
         user = self._create_user()
         device = self._create_device()
@@ -173,6 +177,7 @@ class TestRebuildRadiusAccountingMetrics(
         ):
             call_command("rebuild_radius_accounting_metrics", commit=True)
 
+    @freeze_time()
     def test_commit_cannot_rebuild_hourly_period(self):
         cache.delete(RECONCILIATION_STATE_KEY)
         reconcile_radius_traffic(seed=True)

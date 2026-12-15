@@ -25,11 +25,22 @@ def get_default_password_reset_url(urls):
     return urls.get("default") or urls.get("__all__")
 
 
+def validate_accounting_retention(value):
+    if value is not None and (type(value) is not int or value <= 0):
+        raise ImproperlyConfigured(
+            "OPENWISP_RADIUS_ACCOUNTING_RETENTION_DAYS must be None "
+            "or a positive integer."
+        )
+    return value
+
+
 RADIUS_API = get_settings_value("API", True)
 RADIUS_API_BASEURL = get_settings_value("API_BASEURL", "/")
 RADIUS_API_URLCONF = get_settings_value("API_URLCONF", None)
 EDITABLE_ACCOUNTING = get_settings_value("EDITABLE_ACCOUNTING", False)
-ACCOUNTING_RETENTION_DAYS = get_settings_value("ACCOUNTING_RETENTION_DAYS", 365)
+ACCOUNTING_RETENTION_DAYS = validate_accounting_retention(
+    get_settings_value("ACCOUNTING_RETENTION_DAYS", 365)
+)
 EDITABLE_POSTAUTH = get_settings_value("EDITABLE_POSTAUTH", False)
 GROUPCHECK_ADMIN = get_settings_value("GROUPCHECK_ADMIN", False)
 GROUPREPLY_ADMIN = get_settings_value("GROUPREPLY_ADMIN", False)

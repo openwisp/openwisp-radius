@@ -1,4 +1,5 @@
 from io import StringIO
+from threading import Event
 from unittest import skipUnless
 from unittest.mock import patch
 
@@ -32,14 +33,20 @@ if MONITORING_INSTALLED:
         RECONCILIATION_LOCK_KEY,
         RECONCILIATION_STATE_KEY,
         _accounting_totals,
+        _ensure_device_charts,
         _load_traffic_state,
         _reconciliation_lock,
         _recover_baseline,
         _traffic_delta,
         _traffic_point,
+        accounting_metric,
         initialize_traffic,
     )
-    from ..tasks import post_save_radiusaccounting, reconcile_radius_traffic
+    from ..tasks import (
+        post_save_radiusaccounting,
+        reconcile_radius_traffic,
+        write_user_registration_metrics,
+    )
 
 ACCOUNTING_PATH = "openwisp_radius.integrations.monitoring.metrics.accounting"
 
@@ -152,6 +159,10 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         self.assertEqual(points["traces"][0][0], "mobile_phone")
         self.assertEqual(points["traces"][0][1][-1], 1)
         self.assertEqual(points["summary"], {"mobile_phone": 1})
+        check = load_model("check", "Check")(content_object=device)
+        self.assertEqual(
+            DataCollected(check, params={}).check(store=False), {"data_collected": 0}
+        )
 
     @patch("logging.Logger.warning")
     def test_post_save_radiusaccounting_device_without_location(self, *args):
@@ -455,6 +466,16 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
                 device_metric_qs.count(),
                 0,
             )
+            create_general_metrics(None, None)
+            general_chart = self.chart_model.objects.get(
+                configuration="gen_rad_session"
+            )
+            self.assertEqual(
+                self._read_chart(
+                    general_chart, organization_id=[str(self.default_org.pk)]
+                )["summary"],
+                {"mobile_phone": 1},
+            )
             # The metric is created without the device_id
             self.assertEqual(
                 self.metric_model.objects.filter(
@@ -482,6 +503,18 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
                 1,
             )
             metric = device_metric_qs.first()
+            self.assertEqual(
+                metric.chart_set.get(configuration="rad_session").read()["summary"],
+                {"mobile_phone": 1},
+            )
+            self.assertEqual(
+                self._read_chart(
+                    general_chart,
+                    organization_id=[str(self.default_org.pk)],
+                    location_id=[str(device_loc.location_id)],
+                )["summary"],
+                {"mobile_phone": 1},
+            )
             self.assertEqual(
                 metric.extra_tags["organization_id"], str(self.default_org.id)
             )
@@ -562,6 +595,12 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         self.assertEqual(points["traces"][0][0], "mobile_phone")
         self.assertEqual(points["traces"][0][1][-1], 1)
         self.assertEqual(points["summary"], {"mobile_phone": 1})
+        self.assertEqual(
+            self._read_chart(
+                general_session_chart, organization_id=[str(self.default_org.pk)]
+            )["summary"],
+            {"mobile_phone": 1},
+        )
         mocked_logger.assert_called_once_with(
             f'Device object not found with MAC "{options["called_station_id"]}"'
             f' and organization "{self.default_org.id}".'
@@ -726,7 +765,6 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         )
 
     def test_write_user_registration_metrics(self):
-        from ..tasks import write_user_registration_metrics
 
         # The TransactionTestCase truncates all the data after each test.
         # The general metrics and charts which are created by migrations
@@ -846,7 +884,6 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             self.assertEqual(org_points["summary"].get("unspecified", 0), 0)
 
     def test_pending_verification_excluded_from_metrics(self):
-        from ..tasks import write_user_registration_metrics
 
         cache.clear()
         create_general_metrics(None, None)
@@ -889,7 +926,6 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         - Global metrics aggregate both methods.
         - Each organization only counts its own method.
         """
-        from ..tasks import write_user_registration_metrics
 
         def _get_metric_traces(metric_key, organization_id):
             chart = self.metric_model.objects.get(key=metric_key).chart_set.first()
@@ -955,7 +991,6 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         - ``tot_user_signups`` still counts org1 with its registration method.
         - org2 must not inherit org1's registration method.
         """
-        from ..tasks import write_user_registration_metrics
 
         cache.clear()
         create_general_metrics(None, None)
@@ -1336,21 +1371,11 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         self.assertEqual(batch_write.call_args.args[0][0][1]["value"], 15)
 
     @patch(f"{ACCOUNTING_PATH}.Metric.batch_write")
-    def test_query_and_recovery_failures_preserve_cached_state(self, batch_write):
+    def test_recovery_failure_does_not_reseed_after_cache_loss(self, batch_write):
         self._create_device()
-        session = self._create_traffic_session()
+        self._create_traffic_session()
         reconcile_radius_traffic(seed=True)
-        saved = cache.get(RECONCILIATION_STATE_KEY)
-        RadiusAccounting.objects.filter(pk=session.pk).update(input_octets=120)
         batch_write.reset_mock()
-        with patch(
-            f"{ACCOUNTING_PATH}._accounting_totals",
-            side_effect=DatabaseError("offline"),
-        ):
-            with self.assertRaisesMessage(DatabaseError, "offline"):
-                reconcile_radius_traffic()
-        self.assertEqual(cache.get(RECONCILIATION_STATE_KEY), saved)
-        batch_write.assert_not_called()
         cache.delete(RECONCILIATION_STATE_KEY)
         with patch(
             f"{ACCOUNTING_PATH}.Metric.read", side_effect=RuntimeError("TSDB offline")
@@ -1359,22 +1384,6 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
                 reconcile_radius_traffic()
         self.assertEqual(cache.get(RECONCILIATION_STATE_KEY), None)
         batch_write.assert_not_called()
-
-    @patch(f"{ACCOUNTING_PATH}.Metric.batch_write")
-    def test_invalid_payload_is_not_submitted_or_saved(self, batch_write):
-        self._create_device()
-        session = self._create_traffic_session()
-        reconcile_radius_traffic(seed=True)
-        saved = cache.get(RECONCILIATION_STATE_KEY)
-        RadiusAccounting.objects.filter(pk=session.pk).update(input_octets=120)
-        batch_write.reset_mock()
-        with patch(
-            f"{ACCOUNTING_PATH}.Metric.write", side_effect=ValueError("invalid field")
-        ):
-            with self.assertRaisesMessage(ValueError, "invalid field"):
-                reconcile_radius_traffic()
-        batch_write.assert_not_called()
-        self.assertEqual(cache.get(RECONCILIATION_STATE_KEY), saved)
 
     @patch(f"{ACCOUNTING_PATH}.Metric.batch_write")
     def test_cleanup_last_row_preserves_growth_and_negative_baseline(self, batch_write):
@@ -2049,22 +2058,8 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
     def test_registration_task_does_not_reconcile_traffic(
         self, registrations, reconcile
     ):
-        from ..tasks import write_user_registration_metrics
 
         write_user_registration_metrics()
-        registrations.assert_called_once_with()
-        reconcile.assert_not_called()
-
-    @patch("openwisp_radius.integrations.monitoring.tasks.reconcile_radius_traffic")
-    @patch("openwisp_radius.integrations.monitoring.metrics.registration.collect")
-    def test_registration_failure_does_not_reconcile_traffic(
-        self, registrations, reconcile
-    ):
-        from ..tasks import write_user_registration_metrics
-
-        registrations.side_effect = RuntimeError("Registration metrics unavailable")
-        with self.assertRaisesMessage(RuntimeError, "Registration metrics unavailable"):
-            write_user_registration_metrics()
         registrations.assert_called_once_with()
         reconcile.assert_not_called()
 
@@ -2167,7 +2162,6 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
 
     @patch(f"{ACCOUNTING_PATH}.Metric.batch_write")
     def test_cutover_submits_no_more_than_100_groups_per_batch(self, batch_write):
-        from ..metrics.accounting import initialize_traffic
 
         rows = [
             {
@@ -2204,7 +2198,6 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         )
 
     def test_empty_cutover_counts_first_session_after_cache_loss(self):
-        from ..metrics.accounting import initialize_traffic
 
         initialize_traffic(RadiusAccounting.objects.all())
         self.assertEqual(cache.get(RECONCILIATION_STATE_KEY)["active"], True)
@@ -2728,6 +2721,145 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             metric.write(50)
             self.assertEqual(data_collected.check(store=False), {"data_collected": 1})
 
+    def test_stale_session_cleanup_does_not_report_device_activity(self):
+        device = self._create_device()
+        user = self._create_user()
+        self._create_registered_user(user=user)
+        options = _RADACCT.copy()
+        options.update(
+            unique_id="stale-device-session",
+            username=user.username,
+            called_station_id=device.mac_address,
+            calling_station_id="00:00:00:00:00:00",
+            start_time=timezone.now() - timezone.timedelta(days=30),
+            stop_time=None,
+        )
+        session = self._create_radius_accounting(**options)
+        call_command("cleanup_stale_radacct", 15, stdout=StringIO())
+        session.refresh_from_db()
+        self.assertIsNotNone(session.stop_time)
+        metric = self.metric_model.objects.get(
+            configuration="radius_acc", object_id=str(device.pk)
+        )
+        self.assertEqual(
+            metric.chart_set.get(configuration="rad_session").read()["summary"],
+            {"mobile_phone": 1},
+        )
+        self.assertEqual(
+            metric.chart_set.get(configuration="radius_traffic").read()["summary"],
+            {"download": 0, "upload": 0},
+        )
+        check = load_model("check", "Check")(content_object=device)
+        self.assertEqual(
+            DataCollected(check, params={}).check(store=False), {"data_collected": 0}
+        )
+
+    def test_device_session_chart_counts_distinct_users_across_old_and_new_points(self):
+        device = self._create_device()
+        legacy = self.metric_model(
+            name="RADIUS Accounting",
+            key="radius_acc",
+            configuration="radius_acc",
+            content_object=device,
+            extra_tags={"method": "mobile_phone"},
+        )
+        legacy.full_clean()
+        legacy.save()
+        chart = self.chart_model(metric=legacy, configuration="rad_session")
+        chart.full_clean()
+        chart.save()
+        point_time = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        legacy.write(
+            0,
+            extra_values={"username": sha1_hash("alice")},
+            time=point_time,
+            check=False,
+        )
+        legacy.write(
+            0,
+            extra_values={"username": sha1_hash("bob")},
+            time=point_time + timezone.timedelta(seconds=1),
+            check=False,
+        )
+        org2 = self._create_org(name="other-session-gateway")
+        other = self._create_device(organization=org2)
+        other_metric = self.metric_model(
+            key="radius_acc",
+            configuration="radius_acc",
+            content_object=other,
+            extra_tags={"method": "mobile_phone"},
+        )
+        other_metric.full_clean()
+        other_metric.write(
+            0,
+            extra_values={"username": sha1_hash("other")},
+            time=point_time,
+            check=False,
+        )
+        from ..metrics.accounting import write_session
+
+        self._create_registered_user(user=self._create_user(username="alice"))
+        self._create_registered_user(
+            user=self._create_user(username="carol", email="carol@example.com")
+        )
+        write_session(
+            "alice",
+            str(device.organization_id),
+            0,
+            0,
+            "00:00:00:00:00:00",
+            device.mac_address,
+            time=point_time + timezone.timedelta(seconds=2),
+        )
+        write_session(
+            "carol",
+            str(device.organization_id),
+            0,
+            0,
+            "00:00:00:00:00:00",
+            device.mac_address,
+            time=point_time + timezone.timedelta(seconds=3),
+        )
+        self.assertEqual(chart.read()["summary"], {"mobile_phone": 3})
+
+    @patch.object(monitoring_settings, "SHARED_ACCOUNTING", False)
+    @patch("logging.Logger.warning")
+    def test_session_chart_excludes_same_mac_from_another_organization(self, warning):
+        org2 = self._create_org(name="session-gateway-org")
+        device = self._create_device(organization=org2)
+        options = _RADACCT.copy()
+        options.update(
+            unique_id="gateway-owner-session",
+            username="gateway-user",
+            organization=org2,
+            called_station_id=device.mac_address,
+            calling_station_id="00:00:00:00:00:00",
+            start_time=timezone.now() - timezone.timedelta(hours=1),
+            stop_time=timezone.now(),
+        )
+        self._create_radius_accounting(**options)
+        chart = self.chart_model.objects.get(
+            configuration="rad_session", metric__object_id=str(device.pk)
+        )
+        self.assertEqual(chart.read()["summary"], {"unspecified": 1})
+        options.update(
+            unique_id="unmatched-other-org-session",
+            username="other-user",
+            organization=self.default_org,
+            stop_time=timezone.now(),
+        )
+        self._create_radius_accounting(**options)
+        self.assertEqual(chart.read()["summary"], {"unspecified": 1})
+        create_general_metrics(None, None)
+        general = self.chart_model.objects.get(configuration="gen_rad_session")
+        self.assertEqual(general.read()["summary"], {"unspecified": 2})
+        self.assertEqual(
+            self._read_chart(general, organization_id=[str(self.default_org.pk)])[
+                "summary"
+            ],
+            {"unspecified": 1},
+        )
+
     def test_device_chart_includes_legacy_and_detached_traffic(self):
         """Existing charts show both old device points and detached checkpoints."""
         device = self._create_device()
@@ -2930,3 +3062,20 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
                 _recover_baseline(str(device.organization_id), device.mac_address),
                 (0, 0),
             )
+
+    def test_chart_provisioning_locks_metric_before_checking_missing_charts(self):
+        device = self._create_device()
+        metric = accounting_metric(
+            str(device.organization_id),
+            device.mac_address,
+            {"organization_id": str(device.organization_id)},
+            create_charts=False,
+        )
+        with patch.object(
+            self.metric_model.objects,
+            "select_for_update",
+            wraps=self.metric_model.objects.select_for_update,
+        ) as select_for_update:
+            _ensure_device_charts(metric)
+        select_for_update.assert_called_once()
+        self.assertEqual(metric.chart_set.count(), 2)

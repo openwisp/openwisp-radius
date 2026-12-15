@@ -405,6 +405,7 @@ class TestTasks(FileMixin, BaseTestCase):
         self.assertEqual(User.objects.filter(id__in=[user2.id, user3.id]).count(), 0)
 
     @capture_stdout()
+    @freeze_time("2025-02-13 12:00:00")
     @mock.patch.object(app_settings, "ACCOUNTING_RETENTION_DAYS", 5)
     def test_delete_old_radacct_without_argument_uses_configured_retention(
         self, output
