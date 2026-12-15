@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
 from django.core.management import CommandError
+from django.db import transaction
 from django.db.models import Q, Sum, Value
 from django.db.models.functions import Coalesce, Lower, Replace
 from django.utils import timezone
@@ -53,9 +54,10 @@ def write_session(
         "calling_station_id": sha1_hash(calling_station_id),
         "called_station_id": called_station_id,
     }
-    metric = accounting_metric(
+    chart_metric = accounting_metric(
         organization_id, called_station_id, extra_tags, create_charts=False
     )
+    metric = _detached_metric(chart_metric, extra_tags)
     metric.write(
         input_octets,
         extra_values={
@@ -65,7 +67,7 @@ def write_session(
         time=time,
         check=False,
     )
-    _ensure_device_charts(metric)
+    _ensure_device_charts(chart_metric)
 
 
 def _get_registration_method(username, organization_id):
@@ -346,6 +348,26 @@ def _flush_traffic(state):
         _save_traffic_state(state)
 
 
+def _detached_metric(chart_metric, extra_tags):
+    """
+    Prevent server-generated accounting points from making offline devices
+    appear active in Monitoring.
+
+    Store the device identity in source tags instead of linking the metric
+    directly to the device, so its charts can still retrieve the data.
+    """
+    extra_tags = extra_tags.copy()
+    if chart_metric.object_id:
+        extra_tags["source_object_id"] = str(chart_metric.object_id)
+        extra_tags["source_content_type"] = chart_metric.content_type_key
+    return Metric(
+        key=chart_metric.key,
+        configuration=chart_metric.configuration,
+        field_name=chart_metric.field_name,
+        extra_tags=extra_tags,
+    )
+
+
 def _traffic_point(group, total, delta, timestamp, check=True):
     organization_id, called_station_id = group
     input_total, output_total = total
@@ -356,19 +378,7 @@ def _traffic_point(group, total, delta, timestamp, check=True):
         "called_station_id": called_station_id,
     }
     chart_metric = accounting_metric(organization_id, called_station_id, extra_tags)
-    # Monitoring treats points with content_type and object_id as device
-    # reports, even when the server writes them for an offline device.
-    # Alternate tags let its traffic chart find these points without
-    # falsely marking the device as active.
-    if chart_metric.object_id:
-        extra_tags["source_object_id"] = str(chart_metric.object_id)
-        extra_tags["source_content_type"] = chart_metric.content_type_key
-    metric = Metric(
-        key=chart_metric.key,
-        configuration=chart_metric.configuration,
-        field_name=chart_metric.field_name,
-        extra_tags=extra_tags,
-    )
+    metric = _detached_metric(chart_metric, extra_tags)
     return metric, {
         "value": input_delta,
         "extra_values": {
@@ -667,14 +677,19 @@ def initialize_traffic(queryset):
 def _ensure_device_charts(metric):
     if not metric.object_id:
         return
-    existing = set(metric.chart_set.values_list("configuration", flat=True))
-    # A validation failure can leave a saved metric with only some charts.
-    # Retry only the missing charts rather than relying on metric creation.
-    for configuration in metric.config_dict["charts"]:
-        if configuration not in existing:
-            chart = Chart(metric=metric, configuration=configuration)
-            chart.full_clean()
-            chart.save()
+    with transaction.atomic(using=metric._state.db):
+        # Monitoring does not enforce uniqueness for metric and configuration.
+        # Serialize concurrent Stop and hourly tasks before checking for charts.
+        metric = (
+            Metric.objects.select_for_update().using(metric._state.db).get(pk=metric.pk)
+        )
+        existing = set(metric.chart_set.values_list("configuration", flat=True))
+        # Retry charts missing after earlier partial provisioning.
+        for configuration in metric.config_dict["charts"]:
+            if configuration not in existing:
+                chart = Chart(metric=metric, configuration=configuration)
+                chart.full_clean()
+                chart.save()
 
 
 def _activation_point(timestamp):

@@ -10,7 +10,16 @@ _flux_range = (
     " |> range(start: {time_start}{end_range})"
     ' |> filter(fn: (r) => r._measurement == "{key}")'
 )
-_flux_object_filters = "{content_type_filter}{object_id_filter}"
+# Older points use device tags; server-generated points use source tags so
+# they do not make offline devices appear active.
+_flux_object_filters = (
+    " |> filter(fn: (r) => "
+    "(exists r.content_type and exists r.object_id and "
+    'r.content_type == "{content_type}" and r.object_id == "{object_id}") or '
+    "(exists r.source_content_type and exists r.source_object_id and "
+    'r.source_content_type == "{content_type}" and '
+    'r.source_object_id == "{object_id}"))'
+)
 _flux_organization_filters = "{organization_id_filter}{location_id_filter}"
 _flux_field_group = ' |> group(columns: ["_field"])'
 _flux_method_group = ' |> group(columns: ["method"])'
@@ -170,6 +179,12 @@ total_user_singups_chart_config["label"] = _("Total Registered Users")
 total_user_singups_chart_config["filter__all__"] = True
 total_user_singups_chart_config["order"] = 241
 
+DEVICE_ACCOUNTING_FILTER = (
+    "AND ((content_type = '{content_type}' AND object_id = '{object_id}') "
+    "OR (source_content_type = '{content_type}' "
+    "AND source_object_id = '{object_id}')) "
+)
+
 
 RADIUS_METRICS = {
     "user_signups": {
@@ -223,17 +238,14 @@ RADIUS_METRICS = {
                 ],
                 "unit": "adaptive_prefix+B",
                 "order": 221,
-                # Include old device-tagged points and detached traffic points.
+                # Include old device-tagged points and detached accounting points.
                 "query": {
                     "influxdb": (
                         "SELECT SUM(output_octets) / 1000000000 AS upload, "
                         "SUM(input_octets) / 1000000000 AS download FROM {key} "
                         "WHERE time >= '{time}' {end_date} "
-                        "AND ((content_type = '{content_type}' "
-                        "AND object_id = '{object_id}') "
-                        "OR (source_content_type = '{content_type}' "
-                        "AND source_object_id = '{object_id}')) "
-                        "GROUP BY time(1d)"
+                        + DEVICE_ACCOUNTING_FILTER
+                        + "GROUP BY time(1d)"
                     ),
                     "influxdb2": _flux_traffic(_flux_object_filters),
                 },
@@ -265,9 +277,8 @@ RADIUS_METRICS = {
                     "influxdb": (
                         "SELECT COUNT(DISTINCT(username)) FROM {key} "
                         "WHERE time >= '{time}' {end_date} "
-                        "AND content_type = '{content_type}' "
-                        "AND object_id = '{object_id}' "
-                        "GROUP by time(1d), method"
+                        + DEVICE_ACCOUNTING_FILTER
+                        + "GROUP by time(1d), method"
                     ),
                     "influxdb2": _flux_sessions(_flux_object_filters),
                 },

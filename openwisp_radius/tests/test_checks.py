@@ -6,6 +6,7 @@ from django.db import connection
 from django.test import TestCase
 
 from openwisp_radius import checks
+from openwisp_radius import settings as app_settings
 from openwisp_radius.registration import (
     register_registration_method,
     unregister_registration_method,
@@ -229,3 +230,30 @@ class TestChecks(TestCase):
         )
         with self.assertRaises(ValidationError):
             reply.full_clean()
+
+    def test_accounting_retention_requires_positive_whole_days_or_none(self):
+        message = (
+            "OPENWISP_RADIUS_ACCOUNTING_RETENTION_DAYS must be None "
+            "or a positive integer."
+        )
+        with self.subTest("negative days"):
+            with self.assertRaisesMessage(ImproperlyConfigured, message):
+                app_settings.validate_accounting_retention(-1)
+
+        with self.subTest("zero days"):
+            with self.assertRaisesMessage(ImproperlyConfigured, message):
+                app_settings.validate_accounting_retention(0)
+
+        with self.subTest("fractional days"):
+            with self.assertRaisesMessage(ImproperlyConfigured, message):
+                app_settings.validate_accounting_retention(1.5)
+
+        with self.subTest("string days"):
+            with self.assertRaisesMessage(ImproperlyConfigured, message):
+                app_settings.validate_accounting_retention("5")
+
+        with self.subTest("boolean"):
+            with self.assertRaisesMessage(ImproperlyConfigured, message):
+                app_settings.validate_accounting_retention(True)
+        self.assertEqual(app_settings.validate_accounting_retention(None), None)
+        self.assertEqual(app_settings.validate_accounting_retention(5), 5)

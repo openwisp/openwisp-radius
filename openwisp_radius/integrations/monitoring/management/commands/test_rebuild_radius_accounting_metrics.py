@@ -8,6 +8,7 @@ from django.core.cache import cache
 from django.core.management import CommandError, call_command
 from django.test import tag
 from django.utils import timezone
+from freezegun import freeze_time
 from swapper import load_model
 
 from openwisp_radius.integrations.monitoring.tests.mixins import (
@@ -60,6 +61,8 @@ class TestRebuildRadiusAccountingMetrics(
         )
         options.update(kwargs)
         stop_time = options.pop("stop_time", timezone.now())
+        if "start_time" not in kwargs:
+            options["start_time"] = stop_time - timezone.timedelta(hours=1)
         terminate_cause = options.pop("terminate_cause", "NAS-Reboot")
         session = self._create_radius_accounting(**options)
         RadiusAccounting.objects.filter(pk=session.pk).update(
@@ -145,8 +148,9 @@ class TestRebuildRadiusAccountingMetrics(
         )
 
     @patch("logging.Logger.warning")
+    @freeze_time()
     def test_rebuild_radius_accounting_metrics_deletes_only_session_point(self, *args):
-        from ...tasks import post_save_radiusaccounting
+        from ...metrics.accounting import write_session
 
         user = self._create_user()
         device = self._create_device()
@@ -162,7 +166,7 @@ class TestRebuildRadiusAccountingMetrics(
             input_octets=1000000000,
             output_octets=2000000000,
         )
-        post_save_radiusaccounting(
+        write_session(
             username=accounted_session.username,
             organization_id=str(accounted_session.organization_id),
             input_octets=accounted_session.input_octets,
@@ -176,7 +180,10 @@ class TestRebuildRadiusAccountingMetrics(
             called_station_id=called_station_id,
         )
         call_command(
-            "rebuild_radius_accounting_metrics", commit=True, stdout=StringIO()
+            "rebuild_radius_accounting_metrics",
+            commit=True,
+            end=timezone.now().isoformat(),
+            stdout=StringIO(),
         )
         metric = self.metric_model.objects.get(configuration="radius_acc")
         points = metric.chart_set.get(configuration="radius_traffic").read()
@@ -185,6 +192,7 @@ class TestRebuildRadiusAccountingMetrics(
         self.assertEqual(points["summary"], {"upload": 11, "download": 9})
 
     @patch("logging.Logger.warning")
+    @freeze_time()
     def test_rebuild_radius_accounting_metrics_nas_reboot_filter(self, *args):
         user = self._create_user()
         device = self._create_device()
@@ -220,6 +228,7 @@ class TestRebuildRadiusAccountingMetrics(
         ):
             call_command("rebuild_radius_accounting_metrics", commit=True)
 
+    @freeze_time()
     def test_commit_cannot_rebuild_hourly_period(self):
         cache.delete(RECONCILIATION_STATE_KEY)
         reconcile_radius_traffic(seed=True)
