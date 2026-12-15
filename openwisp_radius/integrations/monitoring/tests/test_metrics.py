@@ -1963,13 +1963,13 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         batch_write.reset_mock()
         original_set = cache.set
 
-        def fail_after_deletion(key, value, **kwargs):
+        def fail_after_deletion(key, value, *args, **kwargs):
             if (
                 key == RECONCILIATION_STATE_KEY
                 and not RadiusAccounting.objects.filter(pk=expired_session.pk).exists()
             ):
                 raise RuntimeError("cache offline after commit")
-            return original_set(key, value, **kwargs)
+            return original_set(key, value, *args, **kwargs)
 
         with patch(f"{ACCOUNTING_PATH}.cache.set", side_effect=fail_after_deletion):
             with self.assertRaisesMessage(RuntimeError, "cache offline after commit"):
