@@ -11,7 +11,7 @@ from openwisp_monitoring.monitoring.configuration import (
 )
 from swapper import load_model
 
-from openwisp_radius.signals import radius_accounting_cleanup, radius_accounting_closed
+from openwisp_radius.signals import radius_accounting_cleanup
 from openwisp_utils.admin_theme import register_dashboard_chart
 
 from .utils import (
@@ -122,15 +122,9 @@ class OpenwispRadiusMonitoringConfig(AppConfig):
 
     def connect_signal_receivers(self):
         from .metrics.accounting import coordinate_accounting_cleanup
-        from .receivers import radius_accounting_closed_handler
 
         RadiusAccounting = load_model("openwisp_radius", "RadiusAccounting")
 
-        radius_accounting_closed.connect(
-            radius_accounting_closed_handler,
-            sender=RadiusAccounting,
-            dispatch_uid="radius_accounting_closed_radius_acc_metric",
-        )
         radius_accounting_cleanup.connect(
             coordinate_accounting_cleanup,
             sender=RadiusAccounting,
