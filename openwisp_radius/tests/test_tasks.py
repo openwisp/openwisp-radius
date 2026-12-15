@@ -459,6 +459,41 @@ class TestTasks(FileMixin, BaseTestCase):
         self.assertEqual(session.stop_time, None)
         mocked_disconnect.assert_not_called()
 
+    @mock.patch.object(ChangeOfAuthorizationManager, "disconnect_session")
+    def test_disconnect_preserves_accounting_stop_received_during_request(
+        self, mocked_disconnect
+    ):
+        org = self._get_org()
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
+        options = _RADACCT.copy()
+        options.update(
+            organization=org,
+            nas_ip_address="10.8.0.1",
+            unique_id="race",
+            start_time=now(),
+        )
+        session = self._create_radius_accounting(**options)
+        org.is_active = False
+        org.save()
+        stop_time = now()
+
+        def receive_stop(session):
+            RadiusAccounting.objects.filter(pk=session.pk).update(
+                stop_time=stop_time, terminate_cause="User-Request"
+            )
+            return True
+
+        mocked_disconnect.side_effect = receive_stop
+        with mock.patch.object(
+            RadiusAccounting, "emit_radius_accounting_closed"
+        ) as emit:
+            tasks.disconnect_organization_sessions(organization_id=str(org.pk))
+        session.refresh_from_db()
+        self.assertEqual(session.stop_time, stop_time)
+        self.assertEqual(session.terminate_cause, "User-Request")
+        emit.assert_not_called()
+
     @mock.patch.object(RadClient, "perform_disconnect")
     def test_disconnect_organization_sessions_missing_nas_secret(
         self, mocked_disconnect

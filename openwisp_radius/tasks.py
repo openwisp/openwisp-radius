@@ -176,41 +176,42 @@ def disconnect_organization_sessions(organization_id):
         return
     if not radius_settings.coa_enabled:
         return
-    sessions = RadiusAccounting.objects.filter(
-        organization_id=organization_id, stop_time__isnull=True
-    ).iterator(chunk_size=DISCONNECT_BATCH_SIZE)
-    closed_sessions = []
-    for session in sessions:
-        try:
-            disconnected = coa_manager.disconnect_session(session)
-        except Exception:
-            logger.exception(
-                f'Unexpected error while disconnecting "{session.unique_id}".'
-            )
-            continue
-        if not disconnected:
-            continue
-        # Disabling an organization removes its devices' configuration, so
-        # the NAS may lose its connection before it can send its own
-        # Accounting-Stop, leaving the session stuck open. Update it here
-        # proactively instead of relying on that.
-        stop_time = timezone.now()
-        session.stop_time = stop_time
-        session.update_time = stop_time
-        session.terminate_cause = "Admin-Reset"
-        closed_sessions.append(session)
-        if len(closed_sessions) == DISCONNECT_BATCH_SIZE:
+    last_pk = None
+    while True:
+        queryset = RadiusAccounting.objects.filter(
+            organization_id=organization_id, stop_time__isnull=True
+        ).order_by("pk")
+        if last_pk is not None:
+            queryset = queryset.filter(pk__gt=last_pk)
+        sessions = list(queryset[:DISCONNECT_BATCH_SIZE])
+        if not sessions:
+            break
+        last_pk = sessions[-1].pk
+        disconnected_ids = []
+        for session in sessions:
+            try:
+                if coa_manager.disconnect_session(session):
+                    disconnected_ids.append(session.pk)
+            except Exception:
+                logger.exception(
+                    f'Unexpected error while disconnecting "{session.unique_id}".'
+                )
+        if disconnected_ids:
             with transaction.atomic():
+                # A real Accounting-Stop may have arrived during the network call.
+                closed_sessions = list(
+                    RadiusAccounting.objects.select_for_update().filter(
+                        pk__in=disconnected_ids, stop_time__isnull=True
+                    )
+                )
+                stop_time = timezone.now()
+                for session in closed_sessions:
+                    session.stop_time = stop_time
+                    session.update_time = stop_time
+                    session.terminate_cause = "Admin-Reset"
                 RadiusAccounting.objects.bulk_update(
                     closed_sessions,
                     fields=["stop_time", "update_time", "terminate_cause"],
                 )
-                RadiusAccounting.emit_radius_accounting_closed(closed_sessions)
-            closed_sessions = []
-    if closed_sessions:
-        with transaction.atomic():
-            RadiusAccounting.objects.bulk_update(
-                closed_sessions,
-                fields=["stop_time", "update_time", "terminate_cause"],
-            )
-            RadiusAccounting.emit_radius_accounting_closed(closed_sessions)
+                if closed_sessions:
+                    RadiusAccounting.emit_radius_accounting_closed(closed_sessions)

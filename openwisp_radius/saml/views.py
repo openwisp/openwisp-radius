@@ -10,6 +10,7 @@ from django.contrib.auth import get_user_model, logout
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.core.exceptions import ObjectDoesNotExist, PermissionDenied, ValidationError
 from django.db import IntegrityError, transaction
+from django.http import HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.views.generic import UpdateView
@@ -64,7 +65,10 @@ class AssertionConsumerServiceView(
     OrganizationSamlMixin, RadiusTokenMixin, BaseAssertionConsumerServiceView
 ):
     def post(self, request, *args, **kwargs):
-        self.get_organization_from_relay_state()
+        try:
+            self.get_organization_from_relay_state()
+        except ValueError:
+            return HttpResponseBadRequest()
         return super().post(request, *args, **kwargs)
 
     def post_login_hook(self, request, user, session_info):

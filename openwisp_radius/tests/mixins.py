@@ -86,7 +86,9 @@ class GetEditFormInlineMixin(object):
                     "radiususergroup_set-MAX_NUM_FORMS": 0,
                 }
             )
-        registered_user = user.registered_users.first()
+        registered_user = user.registered_users.filter(
+            organization=organization
+        ).first()
         if registered_user is not None:
             params.update(
                 {

@@ -1327,6 +1327,12 @@ class AbstractRadiusBatch(OrgMixin, TimeStampedEditableModel):
         return is_async
 
     def process(self, number_of_users=0, is_async=False):
+        Organization = swapper.load_model("openwisp_users", "Organization")
+        if not Organization.objects.filter(
+            pk=self.organization_id, is_active=True
+        ).exists():
+            logger.info(f'RadiusBatch "{self.pk}" skipped: organization is disabled')
+            return
         channel_layer = get_channel_layer()
         if not self.start_processing():
             return

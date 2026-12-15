@@ -1001,6 +1001,20 @@ class TestRadiusBatch(BaseTestCase):
         self.assertEqual(batch.status, RadiusBatch.PROCESSING)
         self.assertFalse(batch.start_processing())
 
+    def test_schedule_processing_skips_batch_for_disabled_organization(self):
+        batch = self._create_radius_batch(
+            name="test", strategy="prefix", prefix="test-prefix"
+        )
+        organization = batch.organization
+        organization.is_active = False
+        organization.save()
+        with self.assertLogs("openwisp_radius.base.models", level="INFO"):
+            batch.schedule_processing(number_of_users=1)
+        batch.refresh_from_db()
+        self.assertEqual(batch.status, RadiusBatch.PENDING)
+        self.assertEqual(get_user_model().objects.count(), 0)
+        self.assertEqual(RegisteredUser.objects.count(), 0)
+
     @mock.patch(
         "openwisp_radius.base.models.get_channel_layer",
         side_effect=RuntimeError("channel layer is unavailable"),

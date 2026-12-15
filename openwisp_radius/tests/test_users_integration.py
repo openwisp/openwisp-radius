@@ -31,6 +31,28 @@ class TestUsersIntegration(GetEditFormInlineMixin, TestBasicUsersIntegration):
 
     is_integration_test = True
 
+    def test_user_inline_params_select_registration_for_requested_organization(self):
+        org_user = self._create_org_user()
+        user = org_user.user
+        org2 = self._create_org(name="Test Organization 2")
+        self._create_org_user(organization=org2, user=user)
+        RegisteredUser.objects.create(user=user, organization=org_user.organization)
+        RegisteredUser.objects.create(user=user, organization=org2)
+        first_registration = user.registered_users.first()
+        target_registration = user.registered_users.exclude(
+            pk=first_registration.pk
+        ).get()
+
+        params = self._get_user_edit_form_inline_params(
+            user, target_registration.organization
+        )
+
+        self.assertEqual(params["registered_users-0-id"], str(target_registration.pk))
+        self.assertEqual(
+            params["registered_users-0-organization"],
+            str(target_registration.organization_id),
+        )
+
     def test_radiustoken_inline_excluded_fields(self):
         user = self._create_user()
         inline = RadiusTokenInline(user.__class__, admin.site)

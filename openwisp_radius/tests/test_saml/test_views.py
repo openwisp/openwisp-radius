@@ -63,6 +63,17 @@ class TestSamlMixin(TestOrganizationMixin, BaseTestSamlMixin):
 class TestAssertionConsumerServiceView(TestSamlMixin, TestCase):
     login_url = reverse("radius:saml2_login")
 
+    def test_acs_rejects_missing_or_malformed_relay_state(self):
+        with self.subTest("missing RelayState"):
+            response = self.client.post(reverse("radius:saml2_acs"), {})
+            self.assertEqual(response.status_code, 400)
+
+        with self.subTest("malformed RelayState"):
+            response = self.client.post(
+                reverse("radius:saml2_acs"), {"RelayState": "http://["}
+            )
+            self.assertEqual(response.status_code, 400)
+
     def _get_relay_state(self, redirect_url, org_slug):
         return f"{redirect_url}?org={org_slug}"
 
