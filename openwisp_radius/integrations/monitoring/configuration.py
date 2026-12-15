@@ -115,7 +115,9 @@ user_signups_chart_trace_labels = {
     "total": _("Total"),
 }
 user_signups_chart_summary_labels = [_("Total new users")]
-session_chart_summary_labels = [_("Unique RADIUS users summed by method")]
+session_chart_summary_labels = [
+    _("Total unique RADIUS users (all registration methods)")
+]
 
 for method, label in REGISTRATION_METHOD_CHOICES:
     if method == "":
@@ -125,7 +127,7 @@ for method, label in REGISTRATION_METHOD_CHOICES:
         _("New %(label)s users" % {"label": label})
     )
     session_chart_summary_labels.append(
-        format_lazy(_("Unique RADIUS users: {method}"), method=label)
+        format_lazy(_("Total unique RADIUS users ({method})"), method=label)
     )
     user_signups_chart_trace_labels[method] = label
     user_signups_chart_order.append(method)
@@ -271,9 +273,7 @@ RADIUS_METRICS = {
                 "trace_order": user_signups_chart_order,
                 "title": _("Unique RADIUS Users"),
                 "label": _("Unique RADIUS Users"),
-                "description": _(
-                    "Unique RADIUS users from accounting sessions collected hourly."
-                ),
+                "description": _("Unique RADIUS users from accounting sessions."),
                 "summary_labels": session_chart_summary_labels,
                 "trace_labels": user_signups_chart_trace_labels,
                 "unit": "",
