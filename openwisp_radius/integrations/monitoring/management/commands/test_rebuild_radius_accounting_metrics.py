@@ -92,6 +92,7 @@ class TestRebuildRadiusAccountingMetrics(
         "rebuild_radius_accounting_metrics.timeseries_db.delete_metric_data"
     )
     @patch("logging.Logger.warning")
+    @freeze_time()
     def test_rebuild_radius_accounting_metrics_commit(
         self, mocked_warning, mocked_delete
     ):

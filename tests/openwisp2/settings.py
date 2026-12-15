@@ -431,8 +431,8 @@ if os.environ.get("MONITORING_INTEGRATION", False):
                 "args": None,
                 "relative": True,
             },
-            "reconcile_radius_traffic": {
-                "task": "openwisp_radius.integrations.monitoring.tasks.reconcile_radius_traffic",
+            "reconcile_radius_accounting": {
+                "task": "openwisp_radius.integrations.monitoring.tasks.reconcile_radius_accounting",
                 "schedule": timedelta(hours=1),
                 "relative": True,
             },

@@ -1,5 +1,6 @@
 from copy import deepcopy
 
+from django.utils.text import format_lazy
 from django.utils.translation import gettext_lazy as _
 from openwisp_monitoring.monitoring.configuration import DEFAULT_COLORS
 
@@ -114,6 +115,7 @@ user_signups_chart_trace_labels = {
     "total": _("Total"),
 }
 user_signups_chart_summary_labels = [_("Total new users")]
+session_chart_summary_labels = [_("Unique RADIUS users summed by method")]
 
 for method, label in REGISTRATION_METHOD_CHOICES:
     if method == "":
@@ -121,6 +123,9 @@ for method, label in REGISTRATION_METHOD_CHOICES:
     user_signups_chart_traces[method] = "stackedbar"
     user_signups_chart_summary_labels.append(
         _("New %(label)s users" % {"label": label})
+    )
+    session_chart_summary_labels.append(
+        format_lazy(_("Unique RADIUS users: {method}"), method=label)
     )
     user_signups_chart_trace_labels[method] = label
     user_signups_chart_order.append(method)
@@ -264,12 +269,12 @@ RADIUS_METRICS = {
                 "fill": "none",
                 "trace_type": user_signups_chart_traces,
                 "trace_order": user_signups_chart_order,
-                "title": _("Unique RADIUS Sessions"),
-                "label": _("Unique RADIUS Sessions"),
+                "title": _("Unique RADIUS Users"),
+                "label": _("Unique RADIUS Users"),
                 "description": _(
-                    "RADIUS Network traffic (total, download and upload)."
+                    "Unique RADIUS users from accounting sessions collected hourly."
                 ),
-                "summary_labels": user_signups_chart_summary_labels,
+                "summary_labels": session_chart_summary_labels,
                 "trace_labels": user_signups_chart_trace_labels,
                 "unit": "",
                 "order": 222,
@@ -350,12 +355,12 @@ RADIUS_METRICS = {
                 "fill": "none",
                 "trace_type": user_signups_chart_traces,
                 "trace_order": user_signups_chart_order,
-                "title": _("Unique RADIUS Sessions"),
-                "label": _("General RADIUS Sessions"),
+                "title": _("Unique RADIUS Users"),
+                "label": _("General Unique RADIUS Users"),
                 "description": _(
-                    "RADIUS Network traffic (total, download and upload)."
+                    "Unique RADIUS users from accounting sessions collected hourly."
                 ),
-                "summary_labels": user_signups_chart_summary_labels,
+                "summary_labels": session_chart_summary_labels,
                 "trace_labels": user_signups_chart_trace_labels,
                 "unit": "",
                 "order": 243,

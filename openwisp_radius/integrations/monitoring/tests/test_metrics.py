@@ -1,5 +1,5 @@
 from io import StringIO
-from threading import Event
+from itertools import count
 from unittest import skipUnless
 from unittest.mock import patch
 
@@ -13,6 +13,7 @@ from django.core.management import CommandError, call_command
 from django.db import DatabaseError, connection, transaction
 from django.db.migrations.loader import MigrationLoader
 from django.test import tag
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from openwisp_monitoring.db import timeseries_db
 from swapper import load_model
@@ -30,24 +31,29 @@ MONITORING_INSTALLED = apps.is_installed("openwisp_radius.integrations.monitorin
 if MONITORING_INSTALLED:
     from openwisp_monitoring.check.classes.data_collected import DataCollected
 
+    from .. import tasks as monitoring_tasks
     from ..metrics.accounting import (
         RECONCILIATION_LOCK_KEY,
         RECONCILIATION_STATE_KEY,
+        SESSION_GROUPS_KEY,
+        SESSION_LOCK_KEY,
         _accounting_totals,
         _ensure_device_charts,
         _load_traffic_state,
         _reconciliation_lock,
         _recover_baseline,
+        _session_batches,
+        _session_group_key,
         _traffic_delta,
         _traffic_point,
         accounting_metric,
         initialize_traffic,
     )
-    from ..tasks import (
-        post_save_radiusaccounting,
-        reconcile_radius_traffic,
-        write_user_registration_metrics,
-    )
+    from ..metrics.accounting import reconcile as reconcile_radius_traffic
+    from ..tasks import post_save_radiusaccounting
+    from ..tasks import reconcile_radius_traffic as traffic_task
+    from ..tasks import reconcile_radius_users as users_task
+    from ..tasks import write_user_registration_metrics
 
 ACCOUNTING_PATH = "openwisp_radius.integrations.monitoring.metrics.accounting"
 
@@ -106,6 +112,17 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         reg_user.save()
         return reg_user
 
+    def _write_legacy_session(self, session):
+        post_save_radiusaccounting(
+            username=session.username,
+            organization_id=str(session.organization_id),
+            input_octets=session.input_octets,
+            output_octets=session.output_octets,
+            calling_station_id=session.calling_station_id,
+            called_station_id=session.called_station_id,
+            time=session.stop_time,
+        )
+
     @patch("logging.Logger.warning")
     def test_post_save_radiusaccounting(self, *args):
         user = self._create_user()
@@ -128,7 +145,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         )
         options["stop_time"] = timezone.now()
 
-        self._create_radius_accounting(**options)
+        self._write_legacy_session(self._create_radius_accounting(**options))
         self.assertEqual(
             self.metric_model.objects.filter(
                 configuration="radius_acc",
@@ -182,7 +199,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             }
         )
         options["stop_time"] = timezone.now()
-        self._create_radius_accounting(**options)
+        self._write_legacy_session(self._create_radius_accounting(**options))
         with self.subTest("location_id should not be set"):
             self.assertEqual(
                 self.metric_model.objects.filter(
@@ -227,57 +244,9 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
     @patch(
         "openwisp_radius.integrations.monitoring.tasks.post_save_radiusaccounting.delay"
     )
-    def test_radius_accounting_closed_handler_open_session(self, mocked_delay):
-        # Import locally because the standard test suite runs without monitoring.
-        from ..receivers import radius_accounting_closed_handler
-
-        radius_options = _RADACCT.copy()
-        radius_options["unique_id"] = "open-session-handler"
-        session = RadiusAccounting(**radius_options)
-        self.assertEqual(session.stop_time, None)
-        radius_accounting_closed_handler(session)
-        mocked_delay.assert_not_called()
-
-    @patch(
-        "openwisp_radius.integrations.monitoring.tasks.post_save_radiusaccounting.delay"
-    )
-    def test_radius_accounting_closed_handler_naive_stop_time(self, mocked_delay):
-        # Import locally because the standard test suite runs without monitoring.
-        from ..receivers import radius_accounting_closed_handler
-
-        naive_stop_time = timezone.datetime(2026, 1, 1, 12, 0, 0)
-        radius_options = _RADACCT.copy()
-        radius_options.update(
-            {
-                "unique_id": "naive-stop-time-handler",
-                "organization": self.default_org,
-                "called_station_id": "AA-BB-CC-DD-EE-FF",
-                "calling_station_id": "00:00:00:00:00:00",
-                "stop_time": naive_stop_time,
-            }
-        )
-        session = RadiusAccounting(**radius_options)
-        radius_accounting_closed_handler(session)
-        mocked_delay.assert_called_once_with(
-            username=radius_options["username"],
-            organization_id=str(self.default_org.id),
-            input_octets=radius_options["input_octets"],
-            output_octets=radius_options["output_octets"],
-            calling_station_id=radius_options["calling_station_id"],
-            called_station_id=radius_options["called_station_id"],
-            time=timezone.make_aware(naive_stop_time),
-        )
-
-    @patch(
-        "openwisp_radius.integrations.monitoring.tasks.post_save_radiusaccounting.delay"
-    )
-    def test_accounting_on_nas_reboot_writes_monitoring_metric(self, mocked_delay):
-        """
-        Regression test for https://github.com/openwisp/openwisp-radius/issues/734.
-
-        Sessions closed by Accounting-On must write monitoring metrics even
-        though the closure path uses bulk_update instead of model save().
-        """
+    def test_accounting_on_nas_reboot_closes_without_submitting_metric(
+        self, mocked_delay
+    ):
         radius_options = _RADACCT.copy()
         radius_options.update(
             {
@@ -296,16 +265,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         )
         self.assertEqual(closed_count, 1)
         session = RadiusAccounting.objects.get(unique_id=radius_options["unique_id"])
-        mocked_delay.assert_called_once_with(
-            username=radius_options["username"],
-            organization_id=str(self.default_org.id),
-            input_octets=radius_options["input_octets"],
-            output_octets=radius_options["output_octets"],
-            calling_station_id=radius_options["calling_station_id"],
-            called_station_id=radius_options["called_station_id"],
-            time=session.stop_time,
-        )
-        mocked_delay.reset_mock()
+        self.assertIsNotNone(session.stop_time)
         closed_count = RadiusAccounting._close_stale_sessions_on_nas_boot(
             called_station_id=radius_options["called_station_id"]
         )
@@ -315,13 +275,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
     @patch(
         "openwisp_radius.integrations.monitoring.tasks.post_save_radiusaccounting.delay"
     )
-    def test_close_previous_radius_accounting_writes_monitoring_metric(
-        self, mocked_delay
-    ):
-        """
-        Regression test ensuring sessions closed by the previous-session
-        cleanup path write monitoring metrics despite using bulk_update.
-        """
+    def test_previous_accounting_closes_without_submitting_metric(self, mocked_delay):
         radius_options = _RADACCT.copy()
         radius_options.update(
             {
@@ -345,24 +299,13 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         )
         self._create_radius_accounting(**new_session_options)
         session = RadiusAccounting.objects.get(unique_id=radius_options["unique_id"])
-        mocked_delay.assert_called_once_with(
-            username=radius_options["username"],
-            organization_id=str(self.default_org.id),
-            input_octets=radius_options["input_octets"],
-            output_octets=radius_options["output_octets"],
-            calling_station_id=radius_options["calling_station_id"],
-            called_station_id=radius_options["called_station_id"],
-            time=session.stop_time,
-        )
+        self.assertIsNotNone(session.stop_time)
+        mocked_delay.assert_not_called()
 
     @patch(
         "openwisp_radius.integrations.monitoring.tasks.post_save_radiusaccounting.delay"
     )
-    def test_closed_radius_accounting_metric_uses_stop_time(self, mocked_delay):
-        """
-        Regression test ensuring sessions created already closed are
-        snapshotted at stop_time rather than task execution time.
-        """
+    def test_closed_radius_accounting_waits_for_reconciliation(self, mocked_delay):
         stop_time = timezone.now() - timezone.timedelta(days=1)
         radius_options = _RADACCT.copy()
         radius_options.update(
@@ -376,15 +319,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             }
         )
         self._create_radius_accounting(**radius_options)
-        mocked_delay.assert_called_once_with(
-            username=radius_options["username"],
-            organization_id=str(self.default_org.id),
-            input_octets=radius_options["input_octets"],
-            output_octets=radius_options["output_octets"],
-            calling_station_id=radius_options["calling_station_id"],
-            called_station_id=radius_options["called_station_id"],
-            time=stop_time,
-        )
+        mocked_delay.assert_not_called()
 
     @patch(
         "openwisp_radius.integrations.monitoring.tasks.post_save_radiusaccounting.delay"
@@ -392,10 +327,6 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
     def test_editing_closed_radius_accounting_does_not_write_metric_again(
         self, mocked_delay
     ):
-        """
-        Regression test ensuring edits to already closed sessions do not write
-        duplicate monitoring metrics after the first close snapshot.
-        """
         stop_time = timezone.now()
         radius_options = _RADACCT.copy()
         radius_options.update(
@@ -409,8 +340,6 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             }
         )
         session = self._create_radius_accounting(**radius_options)
-        mocked_delay.assert_called_once()
-        mocked_delay.reset_mock()
         session.terminate_cause = "User-Request"
         session.save(update_fields=["terminate_cause"])
         mocked_delay.assert_not_called()
@@ -462,7 +391,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
 
         with self.subTest("Test SHARED_ACCOUNTING is set to False"):
             with patch.object(app_settings, "SHARED_ACCOUNTING", False):
-                self._create_radius_accounting(**options)
+                self._write_legacy_session(self._create_radius_accounting(**options))
             self.assertEqual(
                 device_metric_qs.count(),
                 0,
@@ -498,7 +427,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         with self.subTest("Test SHARED_ACCOUNTING is set to True"):
             with patch.object(app_settings, "SHARED_ACCOUNTING", True):
                 options["unique_id"] = "118"
-                self._create_radius_accounting(**options)
+                self._write_legacy_session(self._create_radius_accounting(**options))
             self.assertEqual(
                 device_metric_qs.count(),
                 1,
@@ -553,7 +482,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         options["stop_time"] = timezone.now()
         # Remove calls for user registration from mocked logger
         mocked_logger.reset_mock()
-        self._create_radius_accounting(**options)
+        self._write_legacy_session(self._create_radius_accounting(**options))
         self.assertEqual(
             self.metric_model.objects.filter(
                 configuration="radius_acc",
@@ -635,7 +564,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         )
         options["stop_time"] = timezone.now()
 
-        self._create_radius_accounting(**options)
+        self._write_legacy_session(self._create_radius_accounting(**options))
         self.assertEqual(
             self.metric_model.objects.filter(
                 configuration="radius_acc",
@@ -696,7 +625,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             }
         )
         options["stop_time"] = timezone.now()
-        self._create_radius_accounting(**options)
+        self._write_legacy_session(self._create_radius_accounting(**options))
         self.assertEqual(
             self.metric_model.objects.filter(
                 configuration="radius_acc",
@@ -746,7 +675,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             }
         )
         options["stop_time"] = timezone.now()
-        self._create_radius_accounting(**options)
+        self._write_legacy_session(self._create_radius_accounting(**options))
         self.assertEqual(
             self.metric_model.objects.filter(
                 configuration="radius_acc",
@@ -1167,10 +1096,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         )
         self.assertEqual(write.call_args.kwargs["check"], False)
 
-    @patch(
-        "openwisp_radius.integrations.monitoring.tasks.post_save_radiusaccounting.delay"
-    )
-    def test_accounting_totals_group_sessions_and_missing_totals(self, closed):
+    def test_accounting_totals_group_sessions_and_missing_totals(self):
         options = _RADACCT.copy()
         options.update(
             unique_id="totals-closed",
@@ -1180,7 +1106,6 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             stop_time=timezone.now(),
         )
         self._create_radius_accounting(**options)
-        closed.assert_called_once()
         options.update(
             unique_id="totals-open",
             called_station_id="aa:bb:cc:dd:ee:ff",
@@ -2142,6 +2067,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             input_octets=8 * 10**9,
             output_octets=3 * 10**9,
         )
+        self._write_legacy_session(closed_session)
         open_session = self._create_traffic_session(
             unique_id="open",
             called_station_id=device.mac_address.replace(":", "-").upper(),
@@ -2803,6 +2729,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         call_command("cleanup_stale_radacct", 15, stdout=StringIO())
         session.refresh_from_db()
         self.assertIsNotNone(session.stop_time)
+        self._write_legacy_session(session)
         metric = self.metric_model.objects.get(
             configuration="radius_acc", object_id=str(device.pk)
         )
@@ -2902,7 +2829,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             start_time=timezone.now() - timezone.timedelta(hours=1),
             stop_time=timezone.now(),
         )
-        self._create_radius_accounting(**options)
+        self._write_legacy_session(self._create_radius_accounting(**options))
         chart = self.chart_model.objects.get(
             configuration="rad_session", metric__object_id=str(device.pk)
         )
@@ -2913,7 +2840,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             organization=self.default_org,
             stop_time=timezone.now(),
         )
-        self._create_radius_accounting(**options)
+        self._write_legacy_session(self._create_radius_accounting(**options))
         self.assertEqual(chart.read()["summary"], {"unspecified": 1})
         create_general_metrics(None, None)
         general = self.chart_model.objects.get(configuration="gen_rad_session")
@@ -3144,3 +3071,526 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             _ensure_device_charts(metric)
         select_for_update.assert_called_once()
         self.assertEqual(metric.chart_set.count(), 2)
+
+    def test_prepare_periodic_session_points(self):
+        device = self._create_device()
+        bucket_end = timezone.now().replace(minute=0, second=0, microsecond=0)
+        upper = bucket_end - timezone.timedelta(microseconds=1)
+        lower = upper - timezone.timedelta(hours=3)
+        common = {
+            "nas_ip_address": _RADACCT["nas_ip_address"],
+            "organization": device.organization,
+            "called_station_id": device.mac_address,
+            "calling_station_id": "00:11:22:33:44:55",
+            "input_octets": 0,
+            "output_octets": 0,
+        }
+        sessions = [
+            RadiusAccounting(username="open", start_time=lower, **common),
+            RadiusAccounting(
+                username="instant", start_time=lower, stop_time=lower, **common
+            ),
+            RadiusAccounting(
+                username="closed", start_time=lower, stop_time=upper, **common
+            ),
+            RadiusAccounting(
+                username="closed-after-capture",
+                start_time=lower,
+                stop_time=upper + timezone.timedelta(seconds=1),
+                **common,
+            ),
+            RadiusAccounting(
+                username="old",
+                start_time=lower - timezone.timedelta(days=1),
+                stop_time=lower - timezone.timedelta(seconds=1),
+                **common,
+            ),
+            RadiusAccounting(
+                username="next", start_time=upper, stop_time=upper, **common
+            ),
+            RadiusAccounting(username="open", start_time=lower, **common),
+        ]
+        for session in sessions:
+            session.unique_id = session.username
+        sessions[-1].unique_id = "duplicate-open"
+        RadiusAccounting.objects.bulk_create(sessions)
+        with patch(
+            f"{ACCOUNTING_PATH}.accounting_metric", wraps=accounting_metric
+        ) as resolve:
+            group = (device.organization_id, device.mac_address)
+            batches = list(_session_batches(group, lower, upper, count(), batch_size=3))
+        self.assertEqual([len(batch) for batch in batches], [3, 1])
+        resolve.assert_called_once()
+        points = [point for batch in batches for point in batch]
+        self.assertEqual(
+            {options["extra_values"]["username"] for _, options in points},
+            {sha1_hash(session.username) for session in sessions[:4]},
+        )
+        metric, options = points[0]
+        self.assertEqual(metric.object_id, None)
+        self.assertEqual(metric.extra_tags["source_object_id"], str(device.pk))
+        self.assertEqual(metric.extra_tags["called_station_id"], device.mac_address)
+        self.assertEqual(metric.extra_tags["method"], "unspecified")
+        self.assertEqual(options["time"], upper.replace(microsecond=0))
+        self.assertEqual(options["check"], False)
+        self.assertEqual(options["value"], 0)
+        self.assertEqual(options["extra_values"]["output_octets"], 0)
+        self.assertEqual(points[0][0].tags, points[-1][0].tags)
+        self.assertEqual(metric.tags["called_station_id"], device.mac_address)
+        traffic_metric, traffic_options = _traffic_point(
+            (str(device.organization_id), device.mac_address),
+            (123, 456),
+            (123, 456),
+            options["time"],
+            check=False,
+        )
+        self.metric_model.batch_write([(traffic_metric, traffic_options)])
+        for batch in batches:
+            self.metric_model.batch_write(batch)
+        stored = metric.read(fields=["username"], precision="n")
+        self.assertEqual(
+            {point["username"] for point in stored},
+            {sha1_hash(session.username) for session in sessions[:4]},
+        )
+        bucket_end_ns = int(bucket_end.timestamp()) * 1_000_000_000
+        self.assertEqual(
+            sorted(point["time"] for point in stored),
+            [
+                bucket_end_ns - 1_000_000_000 + offset
+                for offset in (0, 1000, 2000, 3000)
+            ],
+        )
+        traffic_points = traffic_metric.read(
+            fields=["input_octets", "output_octets"], precision="n"
+        )
+        self.assertEqual(sum(point["input_octets"] for point in traffic_points), 123)
+        self.assertEqual(sum(point["output_octets"] for point in traffic_points), 456)
+        self.assertEqual(
+            [point for point in traffic_points if point["input_octets"]],
+            [
+                {
+                    "time": bucket_end_ns - 1_000_000_000,
+                    "input_octets": 123,
+                    "output_octets": 456,
+                }
+            ],
+        )
+        chart = self.chart_model.objects.get(
+            metric__object_id=device.pk, configuration="rad_session"
+        )
+        self.assertEqual(chart.read()["summary"], {"unspecified": 4})
+        _, later_point = next(_session_batches(group, lower, upper, count(1_000_000)))[
+            0
+        ]
+        self.assertEqual(
+            later_point["time"],
+            upper.replace(microsecond=0) + timezone.timedelta(seconds=1),
+        )
+
+    def test_periodic_session_stores_tag_for_missing_called_station(self):
+        upper = timezone.now()
+        lower = upper - timezone.timedelta(hours=1)
+        RadiusAccounting.objects.bulk_create(
+            [
+                RadiusAccounting(
+                    username="missing-station",
+                    unique_id="missing-station",
+                    organization=self.default_org,
+                    nas_ip_address=_RADACCT["nas_ip_address"],
+                    called_station_id="",
+                    start_time=lower,
+                )
+            ]
+        )
+        batch = next(
+            _session_batches((self.default_org.pk, "unknown"), lower, upper, count())
+        )
+        self.metric_model.batch_write(batch)
+        metric, _ = batch[0]
+        self.assertEqual(metric.tags["called_station_id"], "unknown")
+        self.assertEqual(
+            metric.read(fields=["username", "called_station_id"], precision="n"),
+            [
+                {
+                    "time": int(upper.timestamp()) * 1_000_000_000,
+                    "username": sha1_hash("missing-station"),
+                    "called_station_id": "unknown",
+                }
+            ],
+        )
+
+    def test_session_cache_loss_recovers_recent_closures_and_long_running_sessions(
+        self,
+    ):
+        device = self._create_device()
+        upper = timezone.now().replace(microsecond=0)
+        old_start = upper - timezone.timedelta(days=3)
+        self._create_traffic_session(
+            unique_id="old-closure",
+            username="old-closure",
+            start_time=old_start,
+            stop_time=upper - timezone.timedelta(days=2),
+        )
+        self._create_traffic_session(
+            unique_id="idle-user",
+            username="idle-user",
+            start_time=old_start,
+            input_octets=0,
+            output_octets=0,
+        )
+        self._create_traffic_session(
+            unique_id="short-session",
+            username="short-session",
+            start_time=upper - timezone.timedelta(hours=3),
+            stop_time=upper - timezone.timedelta(hours=2),
+        )
+        cache.clear()
+        with patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=upper):
+            self.assertEqual(users_task(), True)
+        chart = self.chart_model.objects.get(
+            configuration="rad_session", metric__object_id=device.pk
+        )
+        self.assertEqual(chart.read()["summary"], {"unspecified": 2})
+        self.assertEqual(str(chart.config_dict["title"]), "Unique RADIUS Users")
+        self.assertEqual(
+            str(chart.summary_labels[0]), "Unique RADIUS users summed by method"
+        )
+        self.assertIn("collected hourly", str(chart.config_dict["description"]))
+
+    def test_user_boundary_recovers_from_latest_username_point(self):
+        device = self._create_device()
+        upper = timezone.now().replace(microsecond=0)
+        previous = upper - timezone.timedelta(days=2)
+        start = previous - timezone.timedelta(hours=1)
+        group = (device.organization_id, device.mac_address)
+        for username, stop in (
+            ("already-reported", previous - timezone.timedelta(minutes=1)),
+            ("at-boundary", previous),
+            ("after-boundary", previous + timezone.timedelta(minutes=5)),
+        ):
+            self._create_traffic_session(
+                unique_id=username, username=username, start_time=start, stop_time=stop
+            )
+        for batch in _session_batches(group, start, previous, count(123)):
+            self.metric_model.batch_write(batch)
+        traffic = _traffic_point(
+            (str(device.organization_id), device.mac_address),
+            (123, 456),
+            (123, 456),
+            upper - timezone.timedelta(minutes=1),
+            check=False,
+        )
+        self.metric_model.batch_write([traffic])
+        cache.clear()
+        with (
+            patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=upper),
+            patch.object(self.metric_model, "batch_write") as submit,
+        ):
+            users_task()
+        submit.assert_called_once()
+        self.assertCountEqual(
+            [
+                options["extra_values"]["username"]
+                for _, options in submit.call_args.args[0]
+            ],
+            [sha1_hash("at-boundary"), sha1_hash("after-boundary")],
+        )
+        self.assertEqual(cache.get(_session_group_key(group))["boundary"], upper)
+
+    def test_user_boundary_read_failure_defers_collection(self):
+        session = self._create_traffic_session()
+        group = (session.organization_id, session.called_station_id)
+        with (
+            patch.object(
+                self.metric_model,
+                "read",
+                side_effect=RuntimeError("InfluxDB unavailable"),
+            ),
+            patch.object(self.metric_model, "batch_write") as submit,
+            patch(f"{ACCOUNTING_PATH}.logger.exception") as log_failure,
+        ):
+            users_task()
+        submit.assert_not_called()
+        log_failure.assert_called_once()
+        self.assertEqual(cache.get(_session_group_key(group)), None)
+
+    @patch.object(monitoring_settings, "SHARED_ACCOUNTING", True)
+    def test_unmatched_shared_station_does_not_recover_from_unscoped_points(self):
+        upper = timezone.now().replace(microsecond=0)
+        previous = upper - timezone.timedelta(hours=1)
+        other_org = self._create_org(name="shared-station-other-org")
+        station = "02:11:22:33:44:55"
+        session = self._create_traffic_session(
+            username="reported",
+            called_station_id=station,
+            start_time=previous - timezone.timedelta(hours=1),
+            stop_time=previous - timezone.timedelta(minutes=5),
+        )
+        self._create_traffic_session(
+            unique_id="unreported",
+            username="unreported",
+            organization=other_org,
+            called_station_id=station,
+            start_time=session.start_time,
+            stop_time=session.stop_time,
+        )
+        group = (session.organization_id, station)
+        for batch in _session_batches(group, session.start_time, previous, count()):
+            metric, _ = batch[0]
+            self.assertNotIn("organization_id", metric.tags)
+            self.assertNotIn("accounting_organization_id", metric.tags)
+            self.metric_model.batch_write(batch)
+        cache.clear()
+        with (
+            patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=upper),
+            patch.object(self.metric_model, "batch_write") as submit,
+        ):
+            users_task()
+        self.assertCountEqual(
+            [
+                options["extra_values"]["username"]
+                for call in submit.call_args_list
+                for _, options in call.args[0]
+            ],
+            [sha1_hash("reported"), sha1_hash("unreported")],
+        )
+
+    def test_empty_session_group_advances_boundary_without_writing(self):
+        device = self._create_device()
+        upper = timezone.now().replace(microsecond=0) - timezone.timedelta(hours=1)
+        session = self._create_traffic_session(
+            start_time=upper - timezone.timedelta(hours=1),
+            stop_time=upper - timezone.timedelta(minutes=10),
+        )
+        with patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=upper):
+            users_task()
+        key = _session_group_key((session.organization_id, device.mac_address))
+        self.assertEqual(cache.get(key)["boundary"], upper)
+        write_batch = self.metric_model.batch_write
+        next_upper = upper + timezone.timedelta(minutes=30)
+        with (
+            patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=next_upper),
+            patch.object(self.metric_model, "batch_write", wraps=write_batch) as submit,
+        ):
+            users_task()
+        self.assertEqual(cache.get(key)["boundary"], next_upper)
+        for call in submit.call_args_list:
+            for _, options in call.args[0]:
+                self.assertNotIn("username", options["extra_values"])
+
+    def test_failed_session_group_recollects_while_other_group_progresses(self):
+        upper = timezone.now().replace(microsecond=0) - timezone.timedelta(hours=1)
+        device = self._create_device()
+        other_org = self._create_org(name="other-session-collector")
+        start = upper - timezone.timedelta(hours=1)
+        failed = self._create_traffic_session(
+            unique_id="failed-group", username="original", start_time=start
+        )
+        self._create_traffic_session(
+            unique_id="successful-group",
+            username="other-tenant",
+            organization=other_org,
+            start_time=start,
+        )
+        failed_key = _session_group_key((failed.organization_id, device.mac_address))
+        other_key = _session_group_key((other_org.pk, device.mac_address))
+        attempts = []
+        write_batch = self.metric_model.batch_write
+
+        def submit(batch):
+            metric, options = batch[0]
+            if metric.tags.get("organization_id") == str(failed.organization_id):
+                attempts.append(options)
+                if options["time"] == upper:
+                    # Monitoring can accept a batch before reporting failure.
+                    write_batch(batch)
+                    raise RuntimeError("submission failed")
+            write_batch(batch)
+
+        with (
+            patch.object(self.metric_model, "batch_write", side_effect=submit),
+            patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=upper) as clock,
+            patch(f"{ACCOUNTING_PATH}.logger.exception") as log_failure,
+        ):
+            users_task()
+            self.assertEqual(cache.get(other_key)["boundary"], upper)
+            self.assertEqual(
+                cache.get(failed_key)["boundary"], upper - timezone.timedelta(days=1)
+            )
+            users_task()
+            self.assertEqual(len(attempts), 1)
+            RadiusAccounting.objects.filter(pk=failed.pk).update(username="changed")
+            clock.return_value += timezone.timedelta(minutes=10)
+            users_task()
+            self.assertEqual(cache.get(other_key)["boundary"], clock.return_value)
+        log_failure.assert_called_once()
+        self.assertEqual(
+            [options["time"] for options in attempts], [upper, clock.return_value]
+        )
+        self.assertEqual(attempts[1]["extra_values"]["username"], sha1_hash("changed"))
+        self.assertEqual(cache.get(failed_key)["boundary"], clock.return_value)
+        self.assertNotIn("pending", cache.get(failed_key))
+        chart = self.chart_model.objects.get(
+            configuration="rad_session", metric__object_id=device.pk
+        )
+        self.assertEqual(chart.read()["summary"], {"unspecified": 2})
+
+    def test_inactive_session_group_is_retired_after_its_final_window(self):
+        upper = timezone.now().replace(microsecond=0)
+        session = self._create_traffic_session(
+            start_time=upper - timezone.timedelta(hours=1),
+            stop_time=upper - timezone.timedelta(minutes=1),
+        )
+        group = (session.organization_id, session.called_station_id)
+        with patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=upper) as clock:
+            users_task()
+            self.assertIn(group, cache.get(SESSION_GROUPS_KEY)["groups"])
+            clock.return_value += timezone.timedelta(days=2)
+            users_task()
+            self.assertNotIn(group, cache.get(SESSION_GROUPS_KEY)["groups"])
+            with patch(f"{ACCOUNTING_PATH}._session_batches") as batches:
+                users_task()
+            batches.assert_not_called()
+
+    def test_session_batches_lookup_methods_in_bulk_and_keep_calling_stations(self):
+        device = self._create_device()
+        upper = timezone.now().replace(microsecond=0)
+        lower = upper - timezone.timedelta(hours=1)
+        user = self._create_user(username="registered", email="registered@example.com")
+        self._create_registered_user(user=user, method="mobile_phone")
+        other_org = self._create_org(name="other-method")
+        self._create_org_user(user=user, organization=other_org)
+        self._create_registered_user(user=user, organization=other_org, method="email")
+        self._create_traffic_session(
+            unique_id="first-station",
+            username=user.username,
+            start_time=lower,
+            calling_station_id="00:11:22:33:44:AA",
+        )
+        self._create_traffic_session(
+            unique_id="second-station",
+            username=user.username,
+            start_time=lower,
+            calling_station_id="00:11:22:33:44:BB",
+        )
+        self._create_traffic_session(
+            unique_id="unregistered",
+            username="unregistered",
+            start_time=lower,
+            calling_station_id="00:11:22:33:44:AA",
+        )
+        group = (device.organization_id, device.mac_address)
+        with CaptureQueriesContext(connection) as queries:
+            batch = next(_session_batches(group, lower, upper, count()))
+        table = connection.ops.quote_name(RegisteredUser._meta.db_table)
+        self.assertEqual(sum(table in query["sql"] for query in queries), 1)
+        self.assertCountEqual(
+            [
+                (
+                    options["extra_values"]["username"],
+                    metric.tags["calling_station_id"],
+                    metric.tags["method"],
+                )
+                for metric, options in batch
+            ],
+            [
+                (
+                    sha1_hash(user.username),
+                    sha1_hash("00:11:22:33:44:AA"),
+                    "mobile_phone",
+                ),
+                (
+                    sha1_hash(user.username),
+                    sha1_hash("00:11:22:33:44:BB"),
+                    "mobile_phone",
+                ),
+                (
+                    sha1_hash("unregistered"),
+                    sha1_hash("00:11:22:33:44:AA"),
+                    "unspecified",
+                ),
+            ],
+        )
+
+    def test_traffic_failure_does_not_block_user_collection(self):
+        device = self._create_device()
+        upper = timezone.now().replace(microsecond=0)
+        session = self._create_traffic_session(
+            start_time=upper - timezone.timedelta(hours=1)
+        )
+        with (
+            patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=upper),
+            patch(
+                f"{ACCOUNTING_PATH}._accounting_totals",
+                side_effect=RuntimeError("traffic query failed"),
+            ),
+        ):
+            with self.assertRaisesMessage(RuntimeError, "traffic query failed"):
+                traffic_task.apply(throw=True)
+            self.assertEqual(users_task.apply(throw=True).get(), True)
+        key = _session_group_key((session.organization_id, device.mac_address))
+        self.assertEqual(cache.get(key)["boundary"], upper)
+
+    def test_user_collection_failure_does_not_block_traffic(self):
+        traffic_task(seed=True)
+        session = self._create_traffic_session(input_octets=123, output_octets=456)
+        with patch(
+            f"{ACCOUNTING_PATH}._sessions_in_window",
+            side_effect=RuntimeError("session query failed"),
+        ):
+            with self.assertRaisesMessage(RuntimeError, "session query failed"):
+                users_task.apply(throw=True)
+            self.assertEqual(traffic_task.apply(throw=True).get(), True)
+        group = (str(session.organization_id), session.called_station_id)
+        self.assertEqual(_load_traffic_state()["groups"][group], (123, 456))
+
+    def test_user_collection_has_its_own_lock(self):
+        with _reconciliation_lock() as traffic_acquired:
+            self.assertEqual(traffic_acquired, True)
+            self.assertEqual(users_task(), True)
+        with _reconciliation_lock(SESSION_LOCK_KEY) as users_acquired:
+            self.assertEqual(users_acquired, True)
+            self.assertEqual(users_task(), False)
+            self.assertEqual(traffic_task(), True)
+            with self.assertRaisesMessage(
+                CommandError, "RADIUS user reconciliation is running; retry cleanup."
+            ):
+                call_command("delete_old_radacct", 10, stdout=StringIO())
+        self.assertEqual(users_task(), True)
+
+    def test_user_collection_restarts_offsets_for_each_group(self):
+        upper = timezone.now().replace(microsecond=0)
+        start = upper - timezone.timedelta(hours=1)
+        self._create_device()
+        self._create_traffic_session(username="alice", start_time=start)
+        self._create_traffic_session(
+            unique_id="same-station", username="bob", start_time=start
+        )
+        self._create_traffic_session(
+            unique_id="other-station",
+            username="carol",
+            called_station_id="02:11:22:33:44:55",
+            start_time=start,
+        )
+        with (
+            patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=upper),
+            patch.object(self.metric_model, "batch_write") as submit,
+        ):
+            users_task()
+        self.assertCountEqual(
+            [
+                options["time"]
+                for call in submit.call_args_list
+                for _, options in call.args[0]
+            ],
+            [upper, upper, upper + timezone.timedelta(microseconds=1)],
+        )
+
+    @patch("openwisp_radius.integrations.monitoring.tasks.reconcile_radius_users.delay")
+    @patch(
+        "openwisp_radius.integrations.monitoring.tasks.reconcile_radius_traffic.delay"
+    )
+    def test_scheduled_reconciliation_dispatches_both_tasks(self, traffic, users):
+        monitoring_tasks.reconcile_radius_accounting()
+        traffic.assert_called_once_with()
+        users.assert_called_once_with()

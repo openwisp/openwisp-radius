@@ -36,3 +36,15 @@ def post_save_radiusaccounting(
 @shared_task
 def reconcile_radius_traffic(seed=False):
     return accounting.reconcile(seed=seed)
+
+
+@shared_task
+def reconcile_radius_users():
+    return accounting.reconcile_users()
+
+
+@shared_task
+def reconcile_radius_accounting():
+    """Dispatch independent collectors from one Celery Beat schedule."""
+    reconcile_radius_traffic.delay()
+    reconcile_radius_users.delay()
