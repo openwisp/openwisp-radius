@@ -1,5 +1,4 @@
 from io import StringIO
-from threading import Event
 from unittest import skipUnless
 from unittest.mock import patch
 
