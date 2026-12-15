@@ -35,7 +35,7 @@ RECONCILIATION_LOCK_KEY = "openwisp_radius:traffic_reconciliation:lock"
 RECONCILIATION_STATE_KEY = "openwisp_radius:traffic_reconciliation:state"
 SESSION_GROUPS_KEY = "openwisp_radius:session_reconciliation:groups"
 SESSION_LOCK_KEY = "openwisp_radius:session_reconciliation:lock"
-# Bound the initial lookback for a group without attributable user points.
+# Keep inactive groups discoverable and retain their cached boundaries for a day.
 SESSION_RECOVERY_WINDOW = timedelta(days=1)
 
 
@@ -106,20 +106,21 @@ def reconcile(seed=False):
 def reconcile_users():
     """Collect users active since each group's last successful collection.
 
-    Recover missing boundaries from InfluxDB, or look back 24 hours if there
-    is no scoped history. A failed group does not delay other groups.
+    Recover missing boundaries from InfluxDB within the past hour. A failed
+    group does not delay other groups.
     """
     with _reconciliation_lock(SESSION_LOCK_KEY) as acquired:
         if not acquired:
             return False
 
         upper = timezone.now().replace(microsecond=0)
-        fallback = upper - SESSION_RECOVERY_WINDOW
-        active_groups = _session_groups(_sessions_in_window(fallback, upper))
+        fallback = upper - timedelta(hours=1)
+        active_groups = _session_groups(
+            _sessions_in_window(upper - SESSION_RECOVERY_WINDOW, upper)
+        )
         index = cache.get(SESSION_GROUPS_KEY)
         if index is None:
-            # After a long outage, an absent group may have closures older than
-            # the fallback window but newer than its last stored user point.
+            # Discover groups with cached boundaries even after a long outage.
             groups = _session_groups(_sessions_in_window(None, upper))
             index = {"groups": groups}
             _save_reconciliation_state(SESSION_GROUPS_KEY, index)
@@ -338,7 +339,12 @@ def _collect_session_group(group, key, fallback, upper):
     and sessions deleted before the retry cannot be recovered.
     """
     state = cache.get(key)
-    lower = state["boundary"] if state else _recover_user_boundary(group) or fallback
+    if state:
+        lower = state["boundary"]
+    else:
+        # A user point can come from a partial collection, not a completed run.
+        recovered = _recover_user_boundary(group)
+        lower = recovered if recovered and fallback <= recovered <= upper else fallback
     if lower >= upper:
         return True
     if state and state.get("attempted_at") == upper:
