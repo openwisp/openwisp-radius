@@ -3229,7 +3229,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             unique_id="old-closure",
             username="old-closure",
             start_time=old_start,
-            stop_time=upper - timezone.timedelta(days=2),
+            stop_time=upper - timezone.timedelta(hours=2),
         )
         self._create_traffic_session(
             unique_id="idle-user",
@@ -3241,8 +3241,8 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         self._create_traffic_session(
             unique_id="short-session",
             username="short-session",
-            start_time=upper - timezone.timedelta(hours=3),
-            stop_time=upper - timezone.timedelta(hours=2),
+            start_time=upper - timezone.timedelta(hours=2),
+            stop_time=upper - timezone.timedelta(minutes=30),
         )
         cache.clear()
         with patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=upper):
@@ -3263,6 +3263,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             str(chart.config_dict["description"]),
             "Unique RADIUS users from accounting sessions.",
         )
+        create_general_metrics(None, None)
         general_chart = self.chart_model.objects.get(configuration="gen_rad_session")
         self.assertEqual(
             str(general_chart.summary_labels[0]),
@@ -3276,7 +3277,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
     def test_user_boundary_recovers_from_latest_username_point(self):
         device = self._create_device()
         upper = timezone.now().replace(microsecond=0)
-        previous = upper - timezone.timedelta(days=2)
+        previous = upper - timezone.timedelta(minutes=30)
         start = previous - timezone.timedelta(hours=1)
         group = (device.organization_id, device.mac_address)
         for username, stop in (
@@ -3340,7 +3341,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             username="reported",
             called_station_id=station,
             start_time=previous - timezone.timedelta(hours=1),
-            stop_time=previous - timezone.timedelta(minutes=5),
+            stop_time=previous + timezone.timedelta(minutes=5),
         )
         self._create_traffic_session(
             unique_id="unreported",
@@ -3431,7 +3432,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             users_task()
             self.assertEqual(cache.get(other_key)["boundary"], upper)
             self.assertEqual(
-                cache.get(failed_key)["boundary"], upper - timezone.timedelta(days=1)
+                cache.get(failed_key)["boundary"], upper - timezone.timedelta(hours=1)
             )
             users_task()
             self.assertEqual(len(attempts), 1)
@@ -3461,8 +3462,15 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         with patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=upper) as clock:
             users_task()
             self.assertIn(group, cache.get(SESSION_GROUPS_KEY)["groups"])
-            clock.return_value += timezone.timedelta(days=2)
+            clock.return_value += timezone.timedelta(hours=2)
             users_task()
+            self.assertIn(group, cache.get(SESSION_GROUPS_KEY)["groups"])
+            clock.return_value += timezone.timedelta(days=2)
+            with patch(f"{ACCOUNTING_PATH}.cache.touch", wraps=cache.touch) as touch:
+                users_task()
+            touch.assert_called_once_with(
+                _session_group_key(group), timeout=24 * 60 * 60
+            )
             self.assertNotIn(group, cache.get(SESSION_GROUPS_KEY)["groups"])
             with patch(f"{ACCOUNTING_PATH}._session_batches") as batches:
                 users_task()
@@ -3610,3 +3618,106 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         monitoring_tasks.reconcile_radius_accounting()
         traffic.assert_called_once_with()
         users.assert_called_once_with()
+
+    def test_old_user_history_is_limited_to_previous_hour(self):
+        device = self._create_device()
+        upper = timezone.now().replace(microsecond=0)
+        previous = upper - timezone.timedelta(hours=3)
+        group = (device.organization_id, device.mac_address)
+        self._create_traffic_session(
+            username="historical",
+            start_time=previous - timezone.timedelta(hours=1),
+            stop_time=previous - timezone.timedelta(minutes=1),
+        )
+        self._create_traffic_session(
+            unique_id="old",
+            username="old",
+            start_time=previous,
+            stop_time=previous + timezone.timedelta(minutes=10),
+        )
+        self._create_traffic_session(
+            unique_id="recent",
+            username="recent",
+            start_time=previous,
+            stop_time=upper - timezone.timedelta(minutes=30),
+        )
+        for batch in _session_batches(
+            group, previous, previous + timezone.timedelta(seconds=1), count()
+        ):
+            self.metric_model.batch_write(batch)
+        cache.clear()
+        with (
+            patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=upper),
+            patch.object(self.metric_model, "batch_write") as submit,
+        ):
+            users_task()
+        submit.assert_called_once()
+        self.assertEqual(
+            [
+                options["extra_values"]["username"]
+                for _, options in submit.call_args.args[0]
+            ],
+            [sha1_hash("recent")],
+        )
+
+    def test_cached_user_boundary_is_not_limited_to_previous_hour(self):
+        upper = timezone.now().replace(microsecond=0)
+        boundary = upper - timezone.timedelta(hours=3)
+        session = self._create_traffic_session(
+            username="closed",
+            start_time=boundary,
+            stop_time=upper - timezone.timedelta(hours=2),
+        )
+        group = (session.organization_id, session.called_station_id)
+        cache.set(_session_group_key(group), {"boundary": boundary}, timeout=None)
+        with (
+            patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=upper),
+            patch.object(
+                self.metric_model, "read", side_effect=RuntimeError("unexpected read")
+            ),
+            patch.object(self.metric_model, "batch_write") as submit,
+        ):
+            users_task()
+        submit.assert_called_once()
+        self.assertEqual(
+            submit.call_args.args[0][0][1]["extra_values"]["username"],
+            sha1_hash("closed"),
+        )
+
+    @patch.object(monitoring_settings, "SHARED_ACCOUNTING", True)
+    def test_shared_device_user_history_does_not_advance_another_organization(self):
+        device = self._create_device()
+        upper = timezone.now().replace(microsecond=0)
+        previous = upper - timezone.timedelta(minutes=10)
+        other_org = self._create_org(name="shared-user-recovery")
+        self._create_traffic_session(
+            username="reported",
+            start_time=previous - timezone.timedelta(hours=1),
+            stop_time=previous - timezone.timedelta(minutes=1),
+        )
+        self._create_traffic_session(
+            unique_id="other-organization",
+            username="other-organization",
+            organization=other_org,
+            start_time=previous - timezone.timedelta(hours=1),
+            stop_time=previous - timezone.timedelta(minutes=5),
+        )
+        group = (device.organization_id, device.mac_address)
+        for batch in _session_batches(
+            group, previous - timezone.timedelta(hours=1), previous, count()
+        ):
+            self.metric_model.batch_write(batch)
+        cache.clear()
+        with (
+            patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=upper),
+            patch.object(self.metric_model, "batch_write") as submit,
+        ):
+            users_task()
+        self.assertCountEqual(
+            [
+                options["extra_values"]["username"]
+                for call in submit.call_args_list
+                for _, options in call.args[0]
+            ],
+            [sha1_hash("other-organization")],
+        )
