@@ -3188,9 +3188,25 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         self.assertEqual(chart.read()["summary"], {"unspecified": 2})
         self.assertEqual(str(chart.config_dict["title"]), "Unique RADIUS Users")
         self.assertEqual(
-            str(chart.summary_labels[0]), "Unique RADIUS users summed by method"
+            str(chart.summary_labels[0]),
+            "Total unique RADIUS users (all registration methods)",
         )
-        self.assertIn("collected hourly", str(chart.config_dict["description"]))
+        self.assertEqual(
+            str(chart.summary_labels[1]), "Total unique RADIUS users (Unspecified)"
+        )
+        self.assertEqual(
+            str(chart.config_dict["description"]),
+            "Unique RADIUS users from accounting sessions.",
+        )
+        general_chart = self.chart_model.objects.get(configuration="gen_rad_session")
+        self.assertEqual(
+            str(general_chart.summary_labels[0]),
+            "Total unique RADIUS users (all registration methods)",
+        )
+        self.assertEqual(
+            str(general_chart.summary_labels[1]),
+            "Total unique RADIUS users (Unspecified)",
+        )
 
     def test_user_boundary_recovers_from_latest_username_point(self):
         device = self._create_device()
