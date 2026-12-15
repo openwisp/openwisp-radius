@@ -1707,6 +1707,41 @@ class TestFreeradiusApi(AcctMixin, ApiTokenMixin, BaseTestCase):
         other_session.refresh_from_db()
         self.assertIsNone(other_session.stop_time)
 
+    @freeze_time(START_DATE)
+    def test_accounting_stop_stores_maximum_session_time(self):
+        session = self._create_radius_accounting(**self._acct_initial_data)
+        data = self.acct_post_data
+        data.update(status_type="Stop", session_time="4294967295")
+        response = self.post_json(self._get_accounting_params(**data))
+        self.assertEqual(response.status_code, 200)
+        session.refresh_from_db()
+        self.assertEqual(session.session_time, 4_294_967_295)
+
+    @freeze_time(START_DATE)
+    @mock.patch("logging.Logger.warn")
+    def test_accounting_rejects_out_of_range_session_time(self, mocked_logger):
+        session = self._create_radius_accounting(**self._acct_initial_data)
+        data = self.acct_post_data
+        data["status_type"] = "Interim-Update"
+
+        with self.subTest("Below zero"):
+            response = self.post_json(
+                self._get_accounting_params(**dict(data, session_time="-1"))
+            )
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.data["session_time"][0].code, "min_value")
+            session.refresh_from_db()
+            self.assertEqual(session.session_time, 0)
+
+        with self.subTest("Above the RADIUS maximum"):
+            response = self.post_json(
+                self._get_accounting_params(**dict(data, session_time="4294967296"))
+            )
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(response.data["session_time"][0].code, "max_value")
+            session.refresh_from_db()
+            self.assertEqual(session.session_time, 0)
+
 
 class TestTransactionFreeradiusApi(
     AcctMixin,
@@ -1812,6 +1847,36 @@ class TestTransactionFreeradiusApi(
                 expected["Session-Timeout"] = {"op": "=", "value": "3600"}
                 del expected["CoovaChilli-Max-Total-Octets"]
                 self.assertEqual(response.data, expected)
+
+    @freeze_time(START_DATE)
+    def test_authorize_overlapping_traffic_counters(self):
+        user = self._get_org_user().user
+        group = user.radiususergroup_set.first().group
+        monthly_check = self._create_radius_groupcheck(
+            group=group, attribute="Max-Monthly-Session-Traffic", value="2000000000"
+        )
+        self._create_radius_accounting(
+            **dict(self._acct_initial_data, input_octets=50000, output_octets=60000),
+            username=user.username,
+            start_time=now(),
+        )
+        counters = app_settings.COUNTERS
+        for monthly_limit in (2000000000, 3000000000, 4000000000):
+            for reverse_order in (False, True):
+                with self.subTest(
+                    monthly_limit=monthly_limit, reverse_order=reverse_order
+                ):
+                    monthly_check.value = str(monthly_limit)
+                    monthly_check.save(update_fields=["value"])
+                    ordered_counters = counters[::-1] if reverse_order else counters
+                    with mock.patch.object(app_settings, "COUNTERS", ordered_counters):
+                        response = self._authorize_user(auth_header=self.auth_header)
+                    self.assertEqual(response.status_code, 200)
+                    expected = _AUTH_TYPE_ACCEPT_RESPONSE.copy()
+                    expected["CoovaChilli-Max-Total-Octets"] = (
+                        min(3000000000, monthly_limit) - 110000
+                    )
+                    self.assertEqual(response.data, expected)
 
     def test_authorize_200(self):
         self._get_org_user()

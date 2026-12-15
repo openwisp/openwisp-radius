@@ -1,28 +1,152 @@
-#!/bin/bash
-set -e
+#!/usr/bin/env python
 
-coverage erase
+"""Run RADIUS tests and validate focused test labels."""
 
-# Standard tests
-coverage run runtests.py --parallel \
-  --exclude-tag=no_parallel 2>&1 \
-|| ./runtests.py --exclude-tag=no_parallel
+import os
+import subprocess
+import sys
 
-# Test extensibility
-SAMPLE_APP=1 coverage run ./runtests.py --parallel \
-  --exclude-tag=no_parallel \
-  --exclude-tag=selenium_tests >/dev/null 2>&1 \
-|| SAMPLE_APP=1 ./runtests.py \
-  --exclude-tag=no_parallel \
-  --exclude-tag=selenium_tests
+from openwisp_utils.test.runner import (
+    InvalidTestArgument,
+    compile_test_label_pattern,
+    prepare_focused_django_tests,
+    validate_test_labels,
+)
 
-# Test integration with monitoring module
-MONITORING_INTEGRATION=1 coverage run runtests.py \
-  --exclude-tag=no_parallel \
-  --exclude-tag=selenium_tests
+sys.path.insert(0, "tests")
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "openwisp2.settings")
 
-# Tests which cannot be run in parallel mode (eg: selenium tests)
-coverage run runtests.py --tag=no_parallel
 
-coverage combine
-coverage xml
+def run_full_suite():
+    """Run the CI coverage configurations, including their serial retries."""
+    command = ["coverage", "run", "./runtests", "--suite"]
+    default_env = os.environ.copy()
+    default_env.pop("SAMPLE_APP", None)
+    default_env.pop("MONITORING_INTEGRATION", None)
+    sample_env = {**default_env, "SAMPLE_APP": "1"}
+    monitoring_env = {**default_env, "MONITORING_INTEGRATION": "1"}
+    exclude_parallel = ["--exclude-tag=no_parallel"]
+    exclude_selenium = exclude_parallel + ["--exclude-tag=selenium_tests"]
+
+    subprocess.run(["coverage", "erase"], check=True)
+    result = subprocess.run(
+        command + ["--parallel"] + exclude_parallel,
+        env=default_env,
+        stderr=subprocess.STDOUT,
+    )
+    if result.returncode:
+        subprocess.run(
+            ["./runtests", "--suite"] + exclude_parallel, env=default_env, check=True
+        )
+    result = subprocess.run(
+        command + ["--parallel"] + exclude_selenium,
+        env=sample_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode:
+        subprocess.run(
+            ["./runtests", "--suite"] + exclude_selenium, env=sample_env, check=True
+        )
+    # The monitoring tag already selects only integration tests. Keep this
+    # run serial so it can include the monitoring Selenium tests.
+    subprocess.run(command, env=monitoring_env, check=True)
+    subprocess.run(command + ["--tag=no_parallel"], env=default_env, check=True)
+    subprocess.run(["coverage", "combine"], check=True)
+    subprocess.run(["coverage", "xml"], check=True)
+
+
+def run_focused_tests(arguments):
+    import django
+
+    sample_modules = ("openwisp2.sample_radius.tests", "openwisp2.sample_users.tests")
+    pattern = compile_test_label_pattern(
+        module_roots=(
+            "openwisp_radius.tests",
+            "openwisp_radius.tests.test_api",
+            "openwisp_radius.tests.test_counters",
+            "openwisp_radius.tests.test_saml",
+            "openwisp_radius.integrations.monitoring.tests",
+        ),
+        exact_modules=(
+            *sample_modules,
+            "openwisp2.integrations.tests",
+            "openwisp_radius.integrations.monitoring.tests",
+            "openwisp_radius.integrations.monitoring.management.commands."
+            "test_rebuild_radius_accounting_metrics",
+        ),
+        allow_subpackages=True,
+    )
+    try:
+        labels = prepare_focused_django_tests(
+            arguments, pattern, sample_modules, ("--failfast", "--noinput")
+        )
+        if any(
+            label.group("module").startswith("openwisp_radius.integrations.monitoring.")
+            for label in labels
+        ):
+            os.environ["MONITORING_INTEGRATION"] = "1"
+        django.setup()
+        validate_test_labels(labels)
+    except InvalidTestArgument as error:
+        print(error, file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    from django.core.management import execute_from_command_line
+
+    if len(sys.argv) == 1 or sys.argv[1:] == ["tests/test_runner.py"]:
+        try:
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "unittest",
+                    "discover",
+                    "-s",
+                    "tests",
+                    "-p",
+                    "test_runner.py",
+                ],
+                check=True,
+            )
+        except subprocess.CalledProcessError as error:
+            sys.exit(error.returncode)
+        if len(sys.argv) > 1:
+            sys.exit(0)
+    if len(sys.argv) == 1:
+        try:
+            run_full_suite()
+        except subprocess.CalledProcessError as error:
+            sys.exit(error.returncode)
+        sys.exit(0)
+    if sys.argv[1] != "--suite":
+        run_focused_tests(sys.argv[1:])
+        execute_from_command_line(sys.argv)
+        sys.exit(0)
+
+    allowed_suites = (
+        ["--parallel", "--exclude-tag=no_parallel"],
+        ["--exclude-tag=no_parallel"],
+        ["--parallel", "--exclude-tag=no_parallel", "--exclude-tag=selenium_tests"],
+        ["--exclude-tag=no_parallel", "--exclude-tag=selenium_tests"],
+        ["--tag=no_parallel"],
+    )
+    monitoring_suite = os.environ.get("MONITORING_INTEGRATION") and not sys.argv[2:]
+    if not monitoring_suite and sys.argv[2:] not in allowed_suites:
+        print("Unsupported test argument", file=sys.stderr)
+        sys.exit(2)
+    sys.argv.pop(1)
+    args = sys.argv
+    args.insert(1, "test")
+    if not os.environ.get("SAMPLE_APP", False):
+        args.insert(2, "openwisp2.integrations")
+        args.insert(3, "openwisp_radius")
+    else:
+        args.insert(2, "openwisp2")
+    if os.environ.get("MONITORING_INTEGRATION", False):
+        args.extend(["--tag", "radius_monitoring"])
+    else:
+        args.extend(["--exclude-tag", "radius_monitoring"])
+    execute_from_command_line(args)

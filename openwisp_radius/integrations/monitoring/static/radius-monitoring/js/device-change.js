@@ -61,8 +61,8 @@
                                 <td class="original"></td>
                                 <td class="field-session_id"><p>${element.session_id}</p></td>
                                 <td class="field-username"><p>${element.username}</p></td>
-                                <td class="field-input_octets"><p>${element.input_octets}</p></td>
-                                <td class="field-output_octets"><p>${element.output_octets}</p></td>
+                                <td class="field-input_octets"><p>${formatOctets(element.input_octets)}</p></td>
+                                <td class="field-output_octets"><p>${formatOctets(element.output_octets)}</p></td>
                                 <td class="field-calling_station_id"><p>${element.calling_station_id}</p></td>
                                 <td class="field-start_time"><p>${element.start_time}</p></td>
                                 <td class="field-stop_time"><p>${element.stop_time}</p></td>
@@ -87,4 +87,28 @@
       });
     }
   });
+
+  const octetNumberFormat = new Intl.NumberFormat(
+    document.documentElement.lang || undefined,
+    { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false },
+  );
+
+  function formatOctets(value) {
+    if (value == null) {
+      return "-";
+    }
+    // Match the accounting admin's decimal units without changing the API.
+    const units = [
+      [10 ** 12, "TB"],
+      [10 ** 9, "GB"],
+      [10 ** 6, "MB"],
+      [10 ** 3, "kB"],
+    ];
+    for (const [factor, unit] of units) {
+      if (Math.abs(value) >= factor) {
+        return `${octetNumberFormat.format(value / factor)} ${unit}`;
+      }
+    }
+    return `${value} B`;
+  }
 })(django.jQuery);
