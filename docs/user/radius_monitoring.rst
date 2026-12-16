@@ -107,5 +107,10 @@ Accounting reconciliation runs on its own hourly schedule. Add the
 collection independently. Disabling registration metrics or a failed
 registration write does not stop traffic updates.
 
+If traffic initialization fails during an upgrade, some open-session
+traffic may already have been submitted. Check the cutover failure logs
+and investigate the submitted points before retrying the upgrade. Retrying
+with a new snapshot without checking can count traffic twice.
+
 Use a shared Django cache accessible to every worker and management
 command. A process-local cache is not suitable for production.
