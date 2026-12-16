@@ -107,6 +107,13 @@ Accounting reconciliation runs on its own hourly schedule. Add the
 collection independently. Disabling registration metrics or a failed
 registration write does not stop traffic updates.
 
+During an upgrade, traffic initialization runs as a migration. Queued
+session-closure tasks must finish under the old release, and hourly
+collection and cleanup must wait until initialization completes. OpenWISP
+RADIUS does not automate this ordering. Traffic from sessions that close
+between the old queue draining and the initialization snapshot may be
+missing from the chart.
+
 If traffic initialization fails during an upgrade, some open-session
 traffic may already have been submitted. Check the cutover failure logs
 and investigate the submitted points before retrying the upgrade. Retrying
