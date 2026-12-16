@@ -3601,9 +3601,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         first_upper = timezone.now().replace(microsecond=0)
         with patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=first_upper):
             users_task()
-        self.assertEqual(
-            cache.get(SESSION_GROUPS_KEY).get("collected_at"), first_upper
-        )
+        self.assertEqual(cache.get(SESSION_GROUPS_KEY).get("collected_at"), first_upper)
         upper = first_upper + timezone.timedelta(hours=2)
         session = self._create_traffic_session(
             username="new-station-user",
