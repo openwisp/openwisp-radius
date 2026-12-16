@@ -106,10 +106,11 @@ def reconcile(seed=False):
 def reconcile_users():
     """Collect users active since each group's last successful collection.
 
-    New groups start at the last successful collection when the index
-    survived, so sessions that ended during a collector outage are not
-    skipped. Otherwise recover missing boundaries from InfluxDB within
-    the past hour. A failed group does not delay other groups.
+    New groups start at the earlier of the last successful collection
+    and the rolling-hour fallback when the index survived, so sessions
+    that ended during a collector outage are not skipped. Otherwise
+    recover missing boundaries from InfluxDB within the past hour.
+    A failed group does not delay other groups.
     """
     with _reconciliation_lock(SESSION_LOCK_KEY) as acquired:
         if not acquired:
