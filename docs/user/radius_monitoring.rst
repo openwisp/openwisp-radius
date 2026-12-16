@@ -77,8 +77,8 @@ Django project's settings as following:
                 "args": None,
                 "relative": True,
             },
-            "reconcile_radius_traffic": {
-                "task": "openwisp_radius.integrations.monitoring.tasks.reconcile_radius_traffic",
+            "reconcile_radius_accounting": {
+                "task": "openwisp_radius.integrations.monitoring.tasks.reconcile_radius_accounting",
                 "schedule": timedelta(hours=1),
                 "relative": True,
             },
@@ -101,10 +101,11 @@ Django project's settings as following:
     come after that app in the ``INSTALLED_APPS``. Otherwise, the
     registration method would not appear in the chart.
 
-Traffic reconciliation runs on its own hourly schedule. Add the
-``reconcile_radius_traffic`` entry even if you already schedule
-``write_user_registration_metrics``. Disabling registration metrics or a
-failed registration write does not stop traffic updates.
+Accounting reconciliation runs on its own hourly schedule. Add the
+``reconcile_radius_accounting`` entry even if you already schedule
+``write_user_registration_metrics``. It dispatches traffic and unique-user
+collection independently. Disabling registration metrics or a failed
+registration write does not stop traffic updates.
 
 Use a shared Django cache accessible to every worker and management
 command. A process-local cache is not suitable for production.
