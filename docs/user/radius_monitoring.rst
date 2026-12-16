@@ -60,6 +60,11 @@ Enabling RADIUS metrics in Django project
 
 .. include:: /partials/settings-note.rst
 
+For new installations and upgrades, use an OpenWISP Monitoring version
+that includes the `stale metric tag fix
+<https://github.com/openwisp/openwisp-monitoring/issues/896>`_. Older
+versions can retain outdated location or organization tags on metrics.
+
 You can enable the monitoring integration by including
 ``openwisp_radius.integrations.monitoring`` in ``INSTALLED_APPS`` of your
 Django project's settings as following:
