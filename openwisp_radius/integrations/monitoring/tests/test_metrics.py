@@ -3627,6 +3627,30 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         )
         self.assertEqual(cache.get(SESSION_GROUPS_KEY)["collected_at"], upper)
 
+    def test_new_session_group_covers_late_row_after_last_collection(self):
+        first_upper = timezone.now().replace(microsecond=0)
+        with patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=first_upper):
+            users_task()
+        # The row is committed after the first collection but the session
+        # stopped before it, as happens with a late accounting update.
+        self._create_traffic_session(
+            username="late-row-user",
+            start_time=first_upper - timezone.timedelta(minutes=90),
+            stop_time=first_upper - timezone.timedelta(minutes=30),
+        )
+        upper = first_upper + timezone.timedelta(minutes=10)
+        with (
+            patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=upper),
+            patch.object(self.metric_model, "read", return_value=[]),
+            patch.object(self.metric_model, "batch_write") as submit,
+        ):
+            users_task()
+        submit.assert_called_once()
+        self.assertEqual(
+            submit.call_args.args[0][0][1]["extra_values"]["username"],
+            sha1_hash("late-row-user"),
+        )
+
     def test_cached_user_boundary_is_not_limited_to_previous_hour(self):
         upper = timezone.now().replace(microsecond=0)
         boundary = upper - timezone.timedelta(hours=3)

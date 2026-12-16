@@ -360,8 +360,11 @@ def _collect_session_group(group, key, fallback, upper, last_collection=None):
         elif last_collection and last_collection <= upper:
             # A station first seen after an outage has no boundary of its
             # own. Start at the previous successful collection so sessions
-            # that ended during the outage are still counted.
-            lower = last_collection
+            # that ended during the outage are still counted, but never
+            # later than the rolling-hour fallback, so rows that arrive
+            # late (committed after that collection, stopped before it)
+            # are still covered when collections run more often than hourly.
+            lower = min(last_collection, fallback)
         else:
             lower = fallback
     if lower >= upper:
