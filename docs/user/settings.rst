@@ -187,6 +187,17 @@ is configured. Your NAS must enforce the timeout; existing sessions are
 not affected. Before lowering the value, shorten any group session
 timeouts that exceed the new limit.
 
+To find these timeouts, load the proposed value in a separate settings
+file and run the check against the deployment database before activating
+the change. Keep the current cleanup schedule unchanged while preparing:
+
+.. code-block:: shell
+
+    ./manage.py check --database default --settings your_project.proposed_settings
+
+Repeat ``--database`` for each database that contains RADIUS data. Each
+``openwisp_radius.E001`` error identifies a group timeout to correct.
+
 Set it to ``None`` to disable both the default cleanup and the
 retention-based session limit. Cleanup with an explicit argument still
 works.

@@ -12,9 +12,7 @@ user_signups_chart_trace_labels = {
     "total": _("Total"),
 }
 user_signups_chart_summary_labels = [_("Total new users")]
-session_chart_summary_labels = [
-    _("Total unique RADIUS users (all registration methods)")
-]
+session_chart_summary_labels = [_("Sum of unique RADIUS users per registration method")]
 
 for method, label in REGISTRATION_METHOD_CHOICES:
     if method == "":

@@ -31,14 +31,19 @@ methods.
 This chart shows total users registered using different registration
 methods in the system on a given date.
 
-3. Unique RADIUS Sessions
-~~~~~~~~~~~~~~~~~~~~~~~~~
+3. Unique RADIUS Users
+~~~~~~~~~~~~~~~~~~~~~~
 
 .. image:: ../images/unique-radius-session-chart.png
     :alt: Unique RADIUS session chart
 
-This chart shows unique RADIUS sessions. It is helpful to know how many
-unique users has used the system in a given time.
+This chart shows the unique RADIUS users collected in each period, grouped
+by registration method. The total adds these groups, so a user recorded
+under more than one method is counted more than once.
+
+If the cache is lost, sessions that ended more than one hour before the
+next collection may be omitted. Users can also be missed if the cache is
+lost after a collection only partially writes its results.
 
 4. RADIUS traffic
 ~~~~~~~~~~~~~~~~~

@@ -470,6 +470,9 @@ def _session_batches(group, lower, upper, offsets, batch_size=500):
                     chart_metric=chart_metric,
                     tags={
                         **tags,
+                        # Shared unmatched devices have no public organization
+                        # tag, but each accounting group needs a separate series.
+                        "accounting_organization_id": organization,
                         "method": clean_registration_method(methods.get(username, ""))
                         or "unspecified",
                         "calling_station_id": sha1_hash(calling_station),

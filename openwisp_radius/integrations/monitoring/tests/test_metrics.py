@@ -3189,7 +3189,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         self.assertEqual(str(chart.config_dict["title"]), "Unique RADIUS Users")
         self.assertEqual(
             str(chart.summary_labels[0]),
-            "Total unique RADIUS users (all registration methods)",
+            "Sum of unique RADIUS users per registration method",
         )
         self.assertEqual(
             str(chart.summary_labels[1]), "Total unique RADIUS users (Unspecified)"
@@ -3202,7 +3202,7 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         general_chart = self.chart_model.objects.get(configuration="gen_rad_session")
         self.assertEqual(
             str(general_chart.summary_labels[0]),
-            "Total unique RADIUS users (all registration methods)",
+            "Sum of unique RADIUS users per registration method",
         )
         self.assertEqual(
             str(general_chart.summary_labels[1]),
@@ -3290,7 +3290,9 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
         for batch in _session_batches(group, session.start_time, previous, count()):
             metric, _ = batch[0]
             self.assertNotIn("organization_id", metric.tags)
-            self.assertNotIn("accounting_organization_id", metric.tags)
+            self.assertEqual(
+                metric.tags["accounting_organization_id"], str(session.organization_id)
+            )
             self.metric_model.batch_write(batch)
         cache.clear()
         with (
@@ -3655,4 +3657,32 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
                 for _, options in call.args[0]
             ],
             [sha1_hash("other-organization")],
+        )
+
+    @patch.object(monitoring_settings, "SHARED_ACCOUNTING", True)
+    def test_unmatched_shared_station_preserves_users_from_both_organizations(self):
+        upper = timezone.now().replace(microsecond=0)
+        station = "02:11:22:33:44:55"
+        other_org = self._create_org(name="shared-user-collision")
+        self._create_traffic_session(
+            username="first-user",
+            called_station_id=station,
+            calling_station_id="",
+            start_time=upper - timezone.timedelta(minutes=30),
+        )
+        self._create_traffic_session(
+            unique_id="second-user",
+            username="second-user",
+            organization=other_org,
+            called_station_id=station,
+            calling_station_id="",
+            start_time=upper - timezone.timedelta(minutes=30),
+        )
+        with patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=upper):
+            users_task()
+        metric = self.metric_model(key="radius_acc", configuration="radius_acc")
+        points = metric.read(fields=["username"], tags={"called_station_id": station})
+        self.assertCountEqual(
+            [point["username"] for point in points],
+            [sha1_hash("first-user"), sha1_hash("second-user")],
         )
