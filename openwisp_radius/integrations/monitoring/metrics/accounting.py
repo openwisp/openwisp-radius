@@ -106,8 +106,10 @@ def reconcile(seed=False):
 def reconcile_users():
     """Collect users active since each group's last successful collection.
 
-    Recover missing boundaries from InfluxDB within the past hour. A failed
-    group does not delay other groups.
+    New groups start at the last successful collection when the index
+    survived, so sessions that ended during a collector outage are not
+    skipped. Otherwise recover missing boundaries from InfluxDB within
+    the past hour. A failed group does not delay other groups.
     """
     with _reconciliation_lock(SESSION_LOCK_KEY) as acquired:
         if not acquired:
@@ -126,16 +128,20 @@ def reconcile_users():
             _save_reconciliation_state(SESSION_GROUPS_KEY, index)
         else:
             groups = index["groups"]
+        last_collection = index.get("collected_at")
         if active_groups - groups:
             # Keep failed groups discoverable even if their sessions disappear.
             groups.update(active_groups)
             _save_reconciliation_state(SESSION_GROUPS_KEY, index)
 
         retired = set()
+        failed = False
         for group in groups:
             try:
                 key = _session_group_key(group)
-                completed = _collect_session_group(group, key, fallback, upper)
+                completed = _collect_session_group(
+                    group, key, fallback, upper, last_collection
+                )
                 if completed and group not in active_groups:
                     # Retain the boundary briefly for late accounting updates.
                     cache.touch(
@@ -143,10 +149,15 @@ def reconcile_users():
                     )
                     retired.add(group)
             except Exception:
+                failed = True
                 logger.exception("Could not collect RADIUS users for group %s", group)
 
         if retired:
             groups.difference_update(retired)
+        if not failed:
+            index["collected_at"] = upper
+            _save_reconciliation_state(SESSION_GROUPS_KEY, index)
+        elif retired:
             _save_reconciliation_state(SESSION_GROUPS_KEY, index)
         return True
 
@@ -331,7 +342,7 @@ def accounting_metric(
 # Unique RADIUS user collection
 
 
-def _collect_session_group(group, key, fallback, upper):
+def _collect_session_group(group, key, fallback, upper, last_collection=None):
     """Submit one group's points and advance its boundary on success.
 
     A failed submission is recollected at the next collection time rather
@@ -344,7 +355,15 @@ def _collect_session_group(group, key, fallback, upper):
     else:
         # A user point can come from a partial collection, not a completed run.
         recovered = _recover_user_boundary(group)
-        lower = recovered if recovered and fallback <= recovered <= upper else fallback
+        if recovered and fallback <= recovered <= upper:
+            lower = recovered
+        elif last_collection and last_collection <= upper:
+            # A station first seen after an outage has no boundary of its
+            # own. Start at the previous successful collection so sessions
+            # that ended during the outage are still counted.
+            lower = last_collection
+        else:
+            lower = fallback
     if lower >= upper:
         return True
     if state and state.get("attempted_at") == upper:

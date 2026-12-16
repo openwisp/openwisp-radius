@@ -3597,6 +3597,38 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             [sha1_hash("recent")],
         )
 
+    def test_new_session_group_after_collector_outage_uses_last_collection(self):
+        first_upper = timezone.now().replace(microsecond=0)
+        with patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=first_upper):
+            users_task()
+        self.assertEqual(
+            cache.get(SESSION_GROUPS_KEY).get("collected_at"), first_upper
+        )
+        upper = first_upper + timezone.timedelta(hours=2)
+        session = self._create_traffic_session(
+            username="new-station-user",
+            start_time=first_upper + timezone.timedelta(minutes=30),
+            stop_time=upper - timezone.timedelta(minutes=30),
+        )
+        with (
+            patch(f"{ACCOUNTING_PATH}.timezone.now", return_value=upper),
+            patch.object(self.metric_model, "read", return_value=[]),
+            patch.object(self.metric_model, "batch_write") as submit,
+        ):
+            users_task()
+        submit.assert_called_once()
+        self.assertEqual(
+            submit.call_args.args[0][0][1]["extra_values"]["username"],
+            sha1_hash("new-station-user"),
+        )
+        self.assertEqual(
+            cache.get(
+                _session_group_key((session.organization_id, session.called_station_id))
+            )["boundary"],
+            upper,
+        )
+        self.assertEqual(cache.get(SESSION_GROUPS_KEY)["collected_at"], upper)
+
     def test_cached_user_boundary_is_not_limited_to_previous_hour(self):
         upper = timezone.now().replace(microsecond=0)
         boundary = upper - timezone.timedelta(hours=3)
