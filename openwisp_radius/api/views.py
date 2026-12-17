@@ -424,6 +424,7 @@ register = RegisterView.as_view()
 
 
 class ObtainAuthTokenView(
+    ErrorDictMixin,
     DispatchOrgMixin,
     RadiusTokenMixin,
     BaseObtainAuthToken,
@@ -527,11 +528,7 @@ class ObtainAuthTokenView(
                             defaults={"method": "pending_verification"},
                         )
                 except ValidationError as error:
-                    validation_errors = error.message_dict
-                    non_field_errors = validation_errors.pop("__all__", None)
-                    if non_field_errors is not None:
-                        validation_errors["non_field_errors"] = non_field_errors
-                    raise serializers.ValidationError(validation_errors)
+                    raise serializers.ValidationError(self._get_error_dict(error))
             else:
                 message = _(
                     "{organization} does not allow self registration of new accounts."

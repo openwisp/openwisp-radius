@@ -518,6 +518,36 @@ class TestApiUserTokenTransactions(ApiTokenMixin, BaseTransactionTestCase):
             self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
             self.assertEqual(response.data["user"], ["invalid membership user"])
 
+        mixed_error_org = self._create_org(name="mixed-error-membership")
+        OrganizationRadiusSettings.objects.create(
+            organization=mixed_error_org, needs_identity_verification=False
+        )
+        mixed_error = ValidationError(
+            {
+                "user": ["invalid membership user"],
+                "__all__": ["membership could not be created"],
+            }
+        )
+
+        with self.subTest(name="field-keyed and non-field validation errors"):
+            with mock.patch.object(
+                OrganizationUser,
+                "full_clean",
+                autospec=True,
+                side_effect=mixed_error,
+            ):
+                response = self.client.post(
+                    reverse("radius:user_auth_token", args=[mixed_error_org.slug]),
+                    {"username": org_user.user.username, "password": "tester"},
+                )
+
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(response.data["user"], ["invalid membership user"])
+            self.assertEqual(
+                response.data["non_field_errors"],
+                ["membership could not be created"],
+            )
+
     def test_get_or_create_radius_token_rejects_disabled_organization(self):
         user = self._get_org_user().user
         disabled_org = self._create_org(name="disabled", slug="disabled")

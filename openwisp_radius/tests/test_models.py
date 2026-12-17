@@ -1321,7 +1321,13 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
         user = self._get_user_with_org()
         org.radius_settings.coa_enabled = True
         org.radius_settings.save()
-        new_group = RadiusGroup.objects.filter(organization=org).first()
+        new_group = RadiusGroup.objects.get(organization=org, name=f"{org.slug}-users")
+        RadiusGroupReply.objects.create(
+            group=new_group,
+            attribute="Session-Timeout",
+            op="=",
+            value="3600",
+        )
         self._create_nas(
             name="10.8.0.0/24",
             organization=org,
@@ -1606,6 +1612,15 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
         org.radius_settings.coa_enabled = True
         org.radius_settings.save()
         user = self._get_user_with_org()
+        power_user_group = RadiusGroup.objects.get(
+            organization=org, name=f"{org.slug}-power-users"
+        )
+        RadiusGroupReply.objects.create(
+            group=power_user_group,
+            attribute="Session-Timeout",
+            op="=",
+            value="3600",
+        )
         nas_options = {
             "organization": org,
             "short_name": "test",
@@ -1624,9 +1639,6 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
         self.assertEqual(org.radius_settings.coa_enabled, True)
         mocked_radclient.reset_mock()
         user_radiususergroup = user.radiususergroup_set.first()
-        power_user_group = RadiusGroup.objects.get(
-            organization=org, name=f"{org.slug}-power-users"
-        )
         user_radiususergroup.group = power_user_group
         user_radiususergroup.save()
         mocked_radclient.assert_not_called()
