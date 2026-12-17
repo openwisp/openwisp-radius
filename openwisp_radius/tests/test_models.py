@@ -1162,8 +1162,7 @@ class TestOrganizationRadiusSettingsCache(BaseTestCase):
             OrganizationRadiusSettings.get_cache_key(org.pk, "ip-"),
             OrganizationRadiusSettings.get_cache_key(org.pk, "org-active-"),
         ]
-        # these keys have no TTL, so a stale value would otherwise
-        # persist forever after re-enabling the organization
+        # Re-enabling clears stale cached values before the cache timeout.
         for key in cache_keys:
             cache.set(key, "stale-value")
 
@@ -1320,9 +1319,23 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
     ):
         org = self._get_org()
         user = self._get_user_with_org()
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
         new_group = RadiusGroup.objects.filter(organization=org).first()
+        self._create_nas(
+            name="10.8.0.0/24",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        session = self._create_radius_accounting(
+            user, org, options={"nas_ip_address": "10.8.0.1"}
+        )
         org.is_active = False
         org.save()
+        session.refresh_from_db()
+        self.assertEqual(session.stop_time, None)
 
         perform_change_of_authorization(
             user_id=user.pk, old_group_id=None, new_group_id=new_group.pk
@@ -1584,9 +1597,14 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
         user_radiususergroup.save()
         mocked_radclient.assert_not_called()
 
+    @mock.patch("openwisp_radius.tasks.disconnect_organization_sessions.delay")
     @mock.patch("openwisp_radius.coa.RadClient")
-    def test_change_of_authorization_organization_disabled(self, mocked_radclient):
+    def test_change_of_authorization_organization_disabled(
+        self, mocked_radclient, mocked_disconnect
+    ):
         org = self._get_org()
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
         user = self._get_user_with_org()
         nas_options = {
             "organization": org,
@@ -1595,15 +1613,15 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
             "secret": "testing123",
         }
         self._create_nas(name="10.8.0.0/24", **nas_options)
-        self._create_radius_accounting(
+        session = self._create_radius_accounting(
             user, org, options={"nas_ip_address": "10.8.0.1"}
         )
         org.is_active = False
         org.save()
-        # Disabling the org also triggers disconnect_organization_sessions
-        # for the open session created above, which is unrelated to what
-        # this test checks. Reset the mock so the assertion below only
-        # covers the RadiusUserGroup change.
+        mocked_disconnect.assert_called_once_with(organization_id=str(org.pk))
+        session.refresh_from_db()
+        self.assertEqual(session.stop_time, None)
+        self.assertEqual(org.radius_settings.coa_enabled, True)
         mocked_radclient.reset_mock()
         user_radiususergroup = user.radiususergroup_set.first()
         power_user_group = RadiusGroup.objects.get(

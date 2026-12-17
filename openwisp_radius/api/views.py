@@ -527,9 +527,11 @@ class ObtainAuthTokenView(
                             defaults={"method": "pending_verification"},
                         )
                 except ValidationError as error:
-                    raise serializers.ValidationError(
-                        {"non_field_errors": error.message_dict.pop("__all__")}
-                    )
+                    validation_errors = error.message_dict
+                    non_field_errors = validation_errors.pop("__all__", None)
+                    if non_field_errors is not None:
+                        validation_errors["non_field_errors"] = non_field_errors
+                    raise serializers.ValidationError(validation_errors)
             else:
                 message = _(
                     "{organization} does not allow self registration of new accounts."
