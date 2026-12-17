@@ -21,4 +21,7 @@ fi
 python -m pip install -U pip wheel setuptools
 python -m pip install -U -r requirements-test.txt
 python -m pip install -e '.[saml,openvpn_status]'
+# Test against the Users branch that provides disabled-organization behavior.
+python -m pip install --upgrade --force-reinstall --no-deps --no-cache-dir \
+    https://github.com/openwisp/openwisp-users/tarball/issues/522-disabled-org
 python -m pip install -U "${DJANGO_VERSION:?Set DJANGO_VERSION to a CI matrix value}"

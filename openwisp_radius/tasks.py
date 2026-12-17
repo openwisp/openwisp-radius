@@ -7,6 +7,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 from django.conf import settings
 from django.core import management
 from django.core.exceptions import ObjectDoesNotExist
+from django.db import transaction
 from django.template import loader
 from django.utils import timezone, translation
 from django.utils.translation import gettext_lazy as _
@@ -18,6 +19,7 @@ from . import settings as app_settings
 from .utils import get_one_time_login_url, load_model
 
 logger = logging.getLogger(__name__)
+DISCONNECT_BATCH_SIZE = 1000
 
 
 @shared_task
@@ -127,9 +129,14 @@ def perform_change_of_authorization(user_id, old_group_id, new_group_id):
 def process_radius_batch(batch_id, number_of_users=None):
     RadiusBatch = load_model("RadiusBatch")
     try:
-        batch = RadiusBatch.objects.get(pk=batch_id)
+        batch = RadiusBatch.objects.select_related("organization").get(pk=batch_id)
     except ObjectDoesNotExist as e:
         logger.warning(f'process_radius_batch("{batch_id}") failed: {e}')
+        return
+    if not batch.organization.is_active:
+        logger.info(
+            f'process_radius_batch("{batch_id}") skipped: organization is disabled'
+        )
         return
     try:
         batch.process(number_of_users=number_of_users, is_async=True)
@@ -139,3 +146,72 @@ def process_radius_batch(batch_id, number_of_users=None):
             f"process for {batch} "
             f"(ID: {batch_id})"
         )
+
+
+@shared_task
+def disconnect_organization_sessions(organization_id):
+    from .coa import coa_manager
+
+    Organization = swapper.load_model("openwisp_users", "Organization")
+    RadiusAccounting = load_model("RadiusAccounting")
+    try:
+        organization = Organization.objects.select_related("radius_settings").get(
+            pk=organization_id
+        )
+    except Organization.DoesNotExist:
+        logger.warning(
+            f'Organization "{organization_id}" does not exist. Skipping disconnect.'
+        )
+        return
+    if organization.is_active:
+        return
+
+    try:
+        radius_settings = organization.radius_settings
+    except ObjectDoesNotExist:
+        logger.warning(
+            f'Organization "{organization_id}" does not have any OpenWISP RADIUS '
+            "settings configured. Skipping disconnect."
+        )
+        return
+    if not radius_settings.coa_enabled:
+        return
+    last_pk = None
+    while True:
+        queryset = RadiusAccounting.objects.filter(
+            organization_id=organization_id, stop_time__isnull=True
+        ).order_by("pk")
+        if last_pk is not None:
+            queryset = queryset.filter(pk__gt=last_pk)
+        sessions = list(queryset[:DISCONNECT_BATCH_SIZE])
+        if not sessions:
+            break
+        last_pk = sessions[-1].pk
+        disconnected_ids = []
+        for session in sessions:
+            try:
+                if coa_manager.disconnect_session(session):
+                    disconnected_ids.append(session.pk)
+            except Exception:
+                logger.exception(
+                    f'Unexpected error while disconnecting "{session.unique_id}".'
+                )
+        if disconnected_ids:
+            with transaction.atomic():
+                # A real Accounting-Stop may have arrived during the network call.
+                closed_sessions = list(
+                    RadiusAccounting.objects.select_for_update().filter(
+                        pk__in=disconnected_ids, stop_time__isnull=True
+                    )
+                )
+                stop_time = timezone.now()
+                for session in closed_sessions:
+                    session.stop_time = stop_time
+                    session.update_time = stop_time
+                    session.terminate_cause = "Admin-Reset"
+                RadiusAccounting.objects.bulk_update(
+                    closed_sessions,
+                    fields=["stop_time", "update_time", "terminate_cause"],
+                )
+                if closed_sessions:
+                    RadiusAccounting.emit_radius_accounting_closed(closed_sessions)
