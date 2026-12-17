@@ -4,12 +4,15 @@ import swapper
 from allauth.socialaccount.models import SocialAccount
 from django.contrib.auth import get_user_model
 from django.contrib.sessions.backends.db import SessionStore
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError
 from django.test import RequestFactory
 from django.urls import reverse
 from django.utils.timezone import localtime
 from freezegun import freeze_time
+from rest_framework import status
 from rest_framework.authtoken.models import Token
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from sesame import settings as sesame_settings
 from sesame.utils import get_token as get_one_time_auth_token_for_user
 
@@ -345,24 +348,40 @@ class TestApiUserTokenTransactions(ApiTokenMixin, BaseTransactionTestCase):
         OrganizationRadiusSettings.objects.create(
             organization=org2, needs_identity_verification=False
         )
-        OrganizationUser.objects.create(user=org_user.user, organization=org2)
-        RegisteredUser.objects.create(
-            user=org_user.user,
-            organization=org2,
-            method="pending_verification",
-        )
         url = reverse("radius:user_auth_token", args=[org2.slug])
+
+        original_get = OrganizationUser.objects.get
+        original_save = OrganizationUser.save
+        membership_lookups = 0
+        membership_saves = 0
+
+        def get_membership_after_concurrent_insert(*args, **kwargs):
+            nonlocal membership_lookups
+            membership_lookups += 1
+            if membership_lookups == 1:
+                raise OrganizationUser.DoesNotExist
+            # Simulate a concurrent insert after the failed savepoint rolls back.
+            original_save(OrganizationUser(user=org_user.user, organization=org2))
+            return original_get(*args, **kwargs)
+
+        def fail_first_membership_save(instance, *args, **kwargs):
+            nonlocal membership_saves
+            membership_saves += 1
+            if membership_saves == 1:
+                raise IntegrityError
+            return original_save(instance, *args, **kwargs)
 
         with (
             mock.patch.object(
                 OrganizationUser.objects,
-                "get_or_create",
-                side_effect=IntegrityError,
+                "get",
+                side_effect=get_membership_after_concurrent_insert,
             ),
             mock.patch.object(
-                RegisteredUser.objects,
-                "get_or_create",
-                side_effect=IntegrityError,
+                OrganizationUser,
+                "save",
+                autospec=True,
+                side_effect=fail_first_membership_save,
             ),
         ):
             response = self.client.post(
@@ -381,6 +400,133 @@ class TestApiUserTokenTransactions(ApiTokenMixin, BaseTransactionTestCase):
                 user=org_user.user, organization=org2
             ).count(),
             1,
+        )
+
+    @capture_any_output()
+    def test_user_auth_token_recovers_from_concurrent_membership_validation(self):
+        org_user = self._get_org_user()
+        org2 = self._create_org(name="org2")
+        OrganizationRadiusSettings.objects.create(
+            organization=org2, needs_identity_verification=False
+        )
+        url = reverse("radius:user_auth_token", args=[org2.slug])
+
+        def add_membership_then_raise_validation_error(instance, *args, **kwargs):
+            OrganizationUser.objects.create(user=org_user.user, organization=org2)
+            raise ValidationError(
+                {"__all__": [ValidationError("duplicate", code="unique_together")]}
+            )
+
+        with mock.patch.object(
+            OrganizationUser,
+            "full_clean",
+            autospec=True,
+            side_effect=add_membership_then_raise_validation_error,
+        ):
+            response = self.client.post(
+                url, {"username": org_user.user.username, "password": "tester"}
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            OrganizationUser.objects.filter(
+                user=org_user.user, organization=org2
+            ).count(),
+            1,
+        )
+        self.assertEqual(
+            RegisteredUser.objects.filter(
+                user=org_user.user, organization=org2
+            ).count(),
+            1,
+        )
+
+    @capture_any_output()
+    def test_user_auth_token_preserves_membership_validation_errors(self):
+        org_user = self._get_org_user()
+        invalid_org = self._create_org(name="invalid-membership")
+        OrganizationRadiusSettings.objects.create(
+            organization=invalid_org, needs_identity_verification=False
+        )
+        invalid_error = ValidationError(
+            {"__all__": [ValidationError("invalid membership", code="invalid")]}
+        )
+
+        with self.subTest(name="non-duplicate validation error"):
+            with mock.patch.object(
+                OrganizationUser,
+                "full_clean",
+                autospec=True,
+                side_effect=invalid_error,
+            ):
+                response = self.client.post(
+                    reverse("radius:user_auth_token", args=[invalid_org.slug]),
+                    {"username": org_user.user.username, "password": "tester"},
+                )
+
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(response.data["non_field_errors"], ["invalid membership"])
+
+        missing_org = self._create_org(name="missing-membership")
+        OrganizationRadiusSettings.objects.create(
+            organization=missing_org, needs_identity_verification=False
+        )
+        duplicate_error = ValidationError(
+            {"__all__": [ValidationError("duplicate", code="unique_together")]}
+        )
+
+        with self.subTest(name="duplicate validation without a persisted membership"):
+            with (
+                mock.patch.object(
+                    OrganizationUser,
+                    "full_clean",
+                    autospec=True,
+                    side_effect=duplicate_error,
+                ),
+                mock.patch.object(
+                    OrganizationUser.objects,
+                    "get",
+                    side_effect=OrganizationUser.DoesNotExist,
+                ),
+            ):
+                response = self.client.post(
+                    reverse("radius:user_auth_token", args=[missing_org.slug]),
+                    {"username": org_user.user.username, "password": "tester"},
+                )
+
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(response.data["non_field_errors"], ["duplicate"])
+
+    def test_get_or_create_radius_token_rejects_disabled_organization(self):
+        user = self._get_org_user().user
+        disabled_org = self._create_org(name="disabled", slug="disabled")
+        disabled_org.is_active = False
+        disabled_org.save()
+
+        with self.assertRaises(PermissionDenied):
+            api_views.RadiusTokenMixin().get_or_create_radius_token(
+                user=user, organization=disabled_org
+            )
+
+        self.assertEqual(RadiusToken.objects.filter(user=user).exists(), False)
+
+    def test_validate_membership_returns_error_for_disabled_organization(self):
+        user = self._get_org_user().user
+        disabled_org = self._create_org(
+            name="disabled", slug="disabled", is_active=False
+        )
+        OrganizationRadiusSettings.objects.create(
+            organization=disabled_org, registration_enabled=True
+        )
+        view = api_views.ObtainAuthTokenView()
+        view.organization = disabled_org
+
+        with self.assertRaises(DRFValidationError) as error:
+            view.validate_membership(user)
+
+        self.assertEqual(
+            error.exception.detail["non_field_errors"],
+            ["Cannot add users to a disabled organization."],
         )
 
     @mock.patch("openwisp_radius.tasks.disconnect_organization_sessions.delay")

@@ -1,9 +1,11 @@
 from datetime import timedelta
 from unittest import mock
+from uuid import uuid4
 
 from allauth.account.models import EmailAddress
 from celery import Celery
 from celery.contrib.testing.worker import start_worker
+from celery.exceptions import SoftTimeLimitExceeded
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import mail, management
@@ -49,6 +51,33 @@ class TestTasks(FileMixin, BaseTestCase):
             }
         )
         return self._create_radius_accounting(**options)
+
+    def test_process_radius_batch_logs_missing_batch_and_returns(self):
+        batch_id = uuid4()
+
+        with mock.patch("openwisp_radius.tasks.logger.warning") as mocked_warning:
+            result = tasks.process_radius_batch(batch_id=batch_id)
+
+        self.assertEqual(result, None)
+        mocked_warning.assert_called_once()
+        self.assertIn(
+            f'process_radius_batch("{batch_id}") failed', mocked_warning.call_args[0][0]
+        )
+
+    @mock.patch.object(RadiusBatch, "process")
+    def test_process_radius_batch_logs_soft_time_limit(self, mocked_process):
+        batch = self._create_radius_batch(
+            strategy="prefix", prefix="test-soft-limit", name="soft-limit"
+        )
+        mocked_process.side_effect = SoftTimeLimitExceeded()
+
+        with mock.patch("openwisp_radius.tasks.logger.error") as mocked_error:
+            result = tasks.process_radius_batch(batch_id=batch.pk)
+
+        self.assertEqual(result, None)
+        mocked_process.assert_called_once_with(number_of_users=None, is_async=True)
+        mocked_error.assert_called_once()
+        self.assertIn(f"ID: {batch.pk}", mocked_error.call_args[0][0])
 
     @freeze_time("1998-01-28")
     def _get_user_from_radius_batch(self, **kwargs):
@@ -443,6 +472,35 @@ class TestTasks(FileMixin, BaseTestCase):
         self.assertEqual(session.terminate_cause, "Admin-Reset")
         mocked_disconnect.assert_called_once_with({"User-Name": session.username})
 
+    def test_disconnect_session_returns_false_when_nas_rejects_request(self):
+        org = self._get_org()
+        session = self._create_radius_accounting_session(
+            org, "10.8.0.1", "disconnect-rejected"
+        )
+
+        with (
+            mock.patch.object(
+                ChangeOfAuthorizationManager,
+                "get_radsecret_from_radacct",
+                return_value="testing123",
+            ),
+            mock.patch("openwisp_radius.coa.RadClient") as mocked_radclient,
+            mock.patch("openwisp_radius.coa.logger.warning") as mocked_warning,
+        ):
+            mocked_radclient.return_value.perform_disconnect.return_value = False
+            result = ChangeOfAuthorizationManager().disconnect_session(session)
+
+        self.assertEqual(result, False)
+        mocked_warning.assert_called_once_with(
+            f'Failed to disconnect "{session.unique_id}".'
+        )
+        mocked_radclient.assert_called_once_with(
+            host=session.nas_ip_address, radsecret="testing123"
+        )
+        mocked_radclient.return_value.perform_disconnect.assert_called_once_with(
+            {"User-Name": session.username}
+        )
+
     @mock.patch.object(RadClient, "perform_disconnect")
     def test_disconnect_organization_sessions_coa_disabled(self, mocked_disconnect):
         org = self._get_org()
@@ -520,6 +578,16 @@ class TestTasks(FileMixin, BaseTestCase):
             tasks.disconnect_organization_sessions.delay(organization_id=str(org.pk))
         self.assertEqual(len(logs.output), 1)
         self.assertIn("does not have any OpenWISP RADIUS settings", logs.output[0])
+
+    def test_disconnect_organization_sessions_missing_organization(self):
+        organization_id = uuid4()
+
+        with mock.patch("openwisp_radius.tasks.logger.warning") as mocked_warning:
+            tasks.disconnect_organization_sessions(organization_id=str(organization_id))
+
+        mocked_warning.assert_called_once_with(
+            f'Organization "{organization_id}" does not exist. Skipping disconnect.'
+        )
 
     @mock.patch.object(
         ChangeOfAuthorizationManager,

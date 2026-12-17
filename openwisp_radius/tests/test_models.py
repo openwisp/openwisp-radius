@@ -4,6 +4,7 @@ from unittest import mock
 from uuid import UUID, uuid4
 
 import swapper
+from celery.exceptions import OperationalError
 from django.apps.registry import apps
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -1135,6 +1136,23 @@ class TestOrganizationRadiusSettingsCache(BaseTestCase):
         self.assertEqual(cache.get(f"rt-{org2_user.username}"), str(org2.pk))
         mocked_disconnect.assert_called_once_with(organization_id=str(org1.pk))
 
+    @mock.patch(
+        "openwisp_radius.receivers.tasks.disconnect_organization_sessions.delay",
+        side_effect=OperationalError("broker unavailable"),
+    )
+    def test_organization_disabled_handler_warns_when_broker_is_unreachable(
+        self, mocked_disconnect
+    ):
+        with mock.patch("openwisp_radius.receivers.logger.warning") as mocked_warning:
+            with self.captureOnCommitCallbacks(execute=True):
+                self.default_org.is_active = False
+                self.default_org.save()
+
+        mocked_warning.assert_called_once_with("Celery broker is unreachable")
+        mocked_disconnect.assert_called_once_with(
+            organization_id=str(self.default_org.pk)
+        )
+
     def test_organization_enabled_handler(self):
         org = self.default_org
         org.is_active = False
@@ -1294,6 +1312,24 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
         )
         self._change_radius_user_group(user, org)
         mocked_task.assert_not_called()
+
+    @mock.patch("openwisp_radius.coa.RadClient")
+    @mock.patch("openwisp_radius.tasks.disconnect_organization_sessions.delay")
+    def test_perform_change_of_authorization_skips_disabled_organization(
+        self, mocked_disconnect, mocked_radclient
+    ):
+        org = self._get_org()
+        user = self._get_user_with_org()
+        new_group = RadiusGroup.objects.filter(organization=org).first()
+        org.is_active = False
+        org.save()
+
+        perform_change_of_authorization(
+            user_id=user.pk, old_group_id=None, new_group_id=new_group.pk
+        )
+
+        mocked_radclient.assert_not_called()
+        mocked_disconnect.assert_called_once_with(organization_id=str(org.pk))
 
     @mock.patch.object(RadClient, "perform_disconnect", return_value=False)
     @mock.patch.object(RadClient, "perform_change_of_authorization", return_value=False)

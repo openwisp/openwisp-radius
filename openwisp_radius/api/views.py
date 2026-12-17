@@ -495,8 +495,28 @@ class ObtainAuthTokenView(
                                     org_user = OrganizationUser(
                                         user=user, organization=self.organization
                                     )
-                                    org_user.full_clean()
-                                    org_user.save()
+                                    try:
+                                        org_user.full_clean()
+                                    except ValidationError as error:
+                                        # Validation can see a concurrent membership
+                                        # after the initial lookup.
+                                        non_field_errors = error.error_dict.get(
+                                            "__all__", []
+                                        )
+                                        if not any(
+                                            validation_error.code == "unique_together"
+                                            for validation_error in non_field_errors
+                                        ):
+                                            raise
+                                        try:
+                                            OrganizationUser.objects.get(
+                                                user=user,
+                                                organization=self.organization,
+                                            )
+                                        except OrganizationUser.DoesNotExist:
+                                            raise error
+                                    else:
+                                        org_user.save()
                             except IntegrityError:
                                 OrganizationUser.objects.get(
                                     user=user, organization=self.organization
