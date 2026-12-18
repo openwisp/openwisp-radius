@@ -11,7 +11,10 @@
     // Move the "RADIUS Sessions" tab after the "Credentials" tab.
     $("ul.tabs li.credentials").after($("ul.tabs li.radius-sessions"));
 
-    const deviceMac = encodeURIComponent($("#id_mac_address").val()),
+    // View-only device pages render the MAC as text instead of an input.
+    const macAddress =
+        $("#id_mac_address").val() || $(".field-mac_address .readonly").text().trim(),
+      deviceMac = encodeURIComponent(macAddress),
       apiEndpoint = `${radiusAccountingApiEndpoint}?called_station_id=${deviceMac}`;
 
     function fetchRadiusSessions() {
