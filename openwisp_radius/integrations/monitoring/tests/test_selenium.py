@@ -2,13 +2,20 @@
 
 from datetime import timedelta
 
+from django.apps import apps as django_apps
 from django.contrib.staticfiles.testing import StaticLiveServerTestCase
+from django.db.migrations.state import ProjectState
 from django.test import tag
 from django.urls import reverse
 from django.utils import timezone
+from openwisp_controller.config.migrations import (
+    assign_permissions_to_groups as assign_controller_permissions,
+)
 from selenium.webdriver.common.by import By
 
+from openwisp_radius.migrations import assign_permissions_to_groups
 from openwisp_radius.tests import CreateRadiusObjectsMixin
+from openwisp_users.migrations import create_default_groups
 from openwisp_utils.tests.selenium import SeleniumTestMixin
 
 from .mixins import CreateDeviceMonitoringMixin
@@ -21,6 +28,12 @@ class TestDeviceAdmin(
     CreateDeviceMonitoringMixin,
     StaticLiveServerTestCase,
 ):
+    ignored_browser_log_messages = SeleniumTestMixin.ignored_browser_log_messages + (
+        "reconnecting-websocket.min.js",
+        "/api/v1/monitoring/geojson/",
+        "/favicon.ico",
+    )
+
     def test_radius_session_tab_formats_octets(self):
         device = self._create_device()
         start_time = timezone.now()
@@ -69,3 +82,29 @@ class TestDeviceAdmin(
             ).text,
             "-",
         )
+
+    def test_radius_session_tab_hidden_without_permission(self):
+        device = self._create_device()
+        # TransactionTestCase flushes the default permission groups.
+        test_apps = ProjectState.from_apps(django_apps).apps
+        create_default_groups(test_apps, None)
+        assign_controller_permissions(test_apps, None)
+        assign_permissions_to_groups(test_apps, None)
+        operator = self._create_operator_without_radius_accounting_permission(
+            [device.organization]
+        )
+        self.web_driver.delete_all_cookies()
+        self.login(username=operator.username, password="tester")
+        device_url = reverse("admin:config_device_change", args=[device.pk])
+        self.open(device_url)
+        self.wait_for_visibility(By.CSS_SELECTOR, "#device_form")
+        self.assertEqual(
+            self.web_driver.find_elements(By.CSS_SELECTOR, "#radius-sessions"), []
+        )
+        self.assertEqual(
+            self.web_driver.find_elements(
+                By.CSS_SELECTOR, 'ul.tabs a[href="#radius-sessions"]'
+            ),
+            [],
+        )
+        self.assert_no_browser_errors()

@@ -1,5 +1,6 @@
 from uuid import uuid4
 
+from django.contrib.auth.models import Permission
 from openwisp_monitoring.db import timeseries_db
 from openwisp_monitoring.db.backends import TIMESERIES_DB
 from openwisp_monitoring.device.utils import manage_short_retention_policy
@@ -50,6 +51,17 @@ class CreateDeviceMonitoringMixin(object):
     @property
     def object_location_model(self):
         return load_model("geo", "DeviceLocation")
+
+    def _create_operator_without_radius_accounting_permission(self, organizations):
+        operator = self._create_operator(organizations=organizations)
+        RadiusAccounting = load_model("openwisp_radius", "RadiusAccounting")
+        operator.groups.get(name="Operator").permissions.remove(
+            *Permission.objects.filter(
+                content_type__app_label=RadiusAccounting._meta.app_label,
+                codename__in=("view_radiusaccounting", "change_radiusaccounting"),
+            )
+        )
+        return operator
 
     def _create_device(self, **kwargs):
         options = dict(

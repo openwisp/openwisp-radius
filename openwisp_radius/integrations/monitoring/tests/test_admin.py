@@ -35,6 +35,19 @@ class TestDeviceAdmin(CreateRadiusObjectsMixin, CreateDeviceMonitoringMixin, Tes
             '<tbody id="radius-session-tbody"></tbody>',
         )
 
+    def test_radius_session_tab_hidden_without_permission(self):
+        device = self._create_device()
+        operator = self._create_operator_without_radius_accounting_permission(
+            [device.organization]
+        )
+        self.client.force_login(operator)
+        response = self.client.get(
+            reverse(f"admin:{self.app_label}_device_change", args=[device.id])
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, 'id="radius-sessions"')
+        self.assertNotContains(response, 'id="radius-session-tbody"')
+
     @freeze_time("2025-02-13 00:00:00+05:30")
     @override_settings(TIME_ZONE="Asia/Kolkata")
     def test_radius_dashboard_chart_data(self):

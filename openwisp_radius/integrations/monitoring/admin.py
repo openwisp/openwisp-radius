@@ -35,6 +35,13 @@ class DeviceAdmin(BaseDeviceAdmin):
         )
         return ctx
 
+    def changeform_view(self, request, object_id=None, form_url="", extra_context=None):
+        extra_context = dict(extra_context or {})
+        extra_context["can_view_radius_accounting"] = request.user.has_perm(
+            f"{RadiusAccounting._meta.app_label}.view_radiusaccounting"
+        )
+        return super().changeform_view(request, object_id, form_url, extra_context)
+
 
 admin.site.unregister(Device)
 admin.site.register(Device, DeviceAdmin)
