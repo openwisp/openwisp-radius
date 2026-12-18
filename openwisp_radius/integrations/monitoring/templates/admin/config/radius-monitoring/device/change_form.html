@@ -7,7 +7,7 @@
 RadiusAccounting model does not have a ForeignKey to Device object.
 Therefore, RadiusAccounting inline is added using HTML and JS.
 {% endcomment %}
-{% if not add %}
+{% if not add and can_view_radius_accounting %}
 <div class="js-inline-admin-formset inline-group" id="radius-sessions">
     <div class="loader"></div>
     <div id="no-session-msg" class="hide"><h3>{% trans "There are no RADIUS sessions for this device." %}</h3></div>
