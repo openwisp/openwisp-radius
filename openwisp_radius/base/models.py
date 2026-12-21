@@ -404,8 +404,19 @@ class StationIdMixin:
         super().clean()
         self._format_station_ids()
 
+    @staticmethod
+    def _prepare_save_args(args, kwargs):
+        # Django 5.2 still accepts update_fields as the fourth positional argument.
+        if len(args) == 4 and kwargs.get("update_fields") is None:
+            args, kwargs["update_fields"] = args[:3], args[3]
+        fields = kwargs.get("update_fields")
+        if fields is not None and not isinstance(fields, frozenset):
+            kwargs["update_fields"] = frozenset(fields)
+        return args
+
     def save(self, *args, **kwargs):
         # REST framework's ModelSerializer saves without calling clean().
+        args = self._prepare_save_args(args, kwargs)
         self._format_station_ids(kwargs.get("update_fields"))
         return super().save(*args, **kwargs)
 
@@ -627,11 +638,12 @@ class AbstractRadiusAccounting(StationIdMixin, OrgMixin, models.Model):
 
     def save(self, *args, **kwargs):
         created = self._state.adding
+        args = self._prepare_save_args(args, kwargs)
         update_fields = kwargs.get("update_fields")
-        if not self.start_time:
+        if (update_fields is None or update_fields) and not self.start_time:
             self.start_time = now()
             if update_fields is not None:
-                update_fields = set(update_fields) | {"start_time"}
+                update_fields = update_fields | {"start_time"}
                 kwargs["update_fields"] = update_fields
         super(AbstractRadiusAccounting, self).save(*args, **kwargs)
         self._emit_radius_accounting_closed(
