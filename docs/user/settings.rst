@@ -691,6 +691,11 @@ is enabled, roaming, reauthentication, NAS restart cleanup and called
 station ID conversion also match previously stored MAC addresses
 regardless of case or separator. SSID suffixes must still match exactly.
 
+On databases that support expression indexes, migration ``0053`` adds an
+index for looking up open sessions by calling MAC address. The index is
+built even when formatting is disabled. On large accounting tables, plan
+for the time and disk space needed to build it during the upgrade.
+
 ``OPENWISP_RADIUS_MAC_ADDR_ROAMING_ENABLED``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

@@ -1,5 +1,6 @@
 import logging
 import os
+from datetime import timedelta
 from unittest import mock, skipIf
 from uuid import UUID, uuid4
 
@@ -9,7 +10,7 @@ from django.apps.registry import apps
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import ProtectedError
 from django.urls import reverse
 from django.utils import timezone
@@ -181,6 +182,31 @@ class TestRadiusAccounting(FileMixin, BaseTestCase):
                     )
                     transaction.set_rollback(True)
                 delay.assert_not_called()
+
+    def test_roaming_station_lookup(self):
+        now = timezone.now()
+        for username, address, start in (
+            ("older", "AA:BB:CC:DD:EE:FF", now - timedelta(hours=1)),
+            ("newer", "aA-Bb-cC-Dd-Ee-Ff", now),
+        ):
+            self._create_radius_accounting(
+                unique_id=username,
+                session_id=username,
+                username=username,
+                nas_ip_address="127.0.0.1",
+                calling_station_id=address,
+                start_time=start,
+            )
+        with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon"):
+            station = RadiusAccounting.station_id_query(
+                "calling_station_id", "aa:bb:cc:dd:ee:ff"
+            )
+        sessions = RadiusAccounting.objects.filter(station, stop_time=None).order_by(
+            "-start_time"
+        )
+        self.assertEqual(sessions.first().username, "newer")
+        if connection.vendor == "sqlite":
+            self.assertIn("radacct_calling_upper_stop", sessions[:1].explain())
 
     def test_multiple_accounting_sessions(self):
         radiusaccounting_options = _RADACCT.copy()

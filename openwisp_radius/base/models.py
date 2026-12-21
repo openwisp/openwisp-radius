@@ -19,10 +19,10 @@ from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.mail import send_mail
 from django.core.serializers.json import DjangoJSONEncoder
-from django.db import models, transaction
+from django.db import connections, models, transaction
 from django.db.models import JSONField, ProtectedError, Q
-from django.db.models.functions import Substr
-from django.db.models.lookups import Exact
+from django.db.models.functions import Substr, Upper
+from django.db.models.lookups import Exact, In
 from django.utils import timezone
 from django.utils.crypto import get_random_string
 from django.utils.formats import number_format
@@ -602,6 +602,13 @@ class AbstractRadiusAccounting(StationIdMixin, OrgMixin, models.Model):
         verbose_name = _("accounting")
         verbose_name_plural = _("accountings")
         abstract = True
+        indexes = [
+            models.Index(
+                Upper("calling_station_id"),
+                "stop_time",
+                name="radacct_calling_upper_stop",
+            )
+        ]
 
     @staticmethod
     def _format_octets(value):
@@ -717,10 +724,16 @@ class AbstractRadiusAccounting(StationIdMixin, OrgMixin, models.Model):
         if not match:
             return Q(**{field: value})
         address, separator, suffix = match.groups()
+        variants = [address.replace(separator, target) for target in (":", "-")]
+        if (
+            field == "calling_station_id"
+            and not suffix
+            and connections[cls.objects.db].features.supports_expression_indexes
+        ):
+            return Q(In(Upper(field), [variant.upper() for variant in variants]))
         query = Q()
-        for target in (":", "-"):
-            variant = address.replace(separator, target) + (suffix or "")
-            query |= Q(**{f"{field}__iexact": variant})
+        for variant in variants:
+            query |= Q(**{f"{field}__iexact": variant + (suffix or "")})
         if suffix:
             query &= Q(Exact(_StationSuffix(field, len(address) + 1), suffix))
         return query
