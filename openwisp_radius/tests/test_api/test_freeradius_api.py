@@ -437,7 +437,7 @@ class TestFreeradiusApi(AcctMixin, ApiTokenMixin, BaseTestCase):
 
     @mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "lower-colon")
     def test_unchanged_station_ids(self):
-        for value in (None, "", "Router", "AA-BB-CC-DD-EE-FF00"):
+        for value in (None, "", 123, "Router", "AA-BB-CC-DD-EE-FF00"):
             with self.subTest(value=value):
                 record = RadiusPostAuth(called_station_id=value)
                 record.clean()

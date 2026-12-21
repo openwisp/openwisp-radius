@@ -376,7 +376,7 @@ class StationIdMixin:
 
     @classmethod
     def _match_station_mac(cls, value):
-        if app_settings.MAC_ADDRESS_FORMAT and value:
+        if app_settings.MAC_ADDRESS_FORMAT and isinstance(value, str):
             return cls._station_mac.fullmatch(value)
 
     @classmethod
