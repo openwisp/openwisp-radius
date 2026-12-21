@@ -133,13 +133,13 @@ class FreeradiusApiAuthentication(BaseAuthentication):
         if not username or not RE_MAC_ADDR.search(username):
             # Username is either None or not a MAC addresss
             return username, request
-        calling_station_id = RadiusAccounting.format_station_id(
-            RE_MAC_ADDR.match(username)[0]
+        station = RadiusAccounting.station_id_query(
+            "calling_station_id", RE_MAC_ADDR.match(username)[0]
         )
         # Get the most recent open session for the roaming user
         open_session = (
             RadiusAccounting.objects.select_related("organization__radius_settings")
-            .filter(calling_station_id=calling_station_id, stop_time=None)
+            .filter(station, stop_time=None)
             .order_by("-start_time")
             .first()
         )
@@ -382,10 +382,13 @@ class AuthorizeView(GenericAPIView, IDVerificationHelper):
         # on the NAS anymore, for this reason, we shall allow re-authentication
         # of the same client on the same NAS.
         if called_station_id and calling_station_id:
-            format_id = RadiusAccounting.format_station_id
             open_sessions = open_sessions.exclude(
-                called_station_id=format_id(called_station_id),
-                calling_station_id=format_id(calling_station_id),
+                RadiusAccounting.station_id_query(
+                    "called_station_id", called_station_id
+                ),
+                RadiusAccounting.station_id_query(
+                    "calling_station_id", calling_station_id
+                ),
             )
         open_sessions = open_sessions.count()
         if open_sessions >= max_simultaneous:

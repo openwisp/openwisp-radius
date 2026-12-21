@@ -8,6 +8,7 @@ from django.apps.registry import apps
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
+from django.db import transaction
 from django.db.models import ProtectedError
 from django.urls import reverse
 from django.utils import timezone
@@ -149,11 +150,36 @@ class TestRadiusAccounting(FileMixin, BaseTestCase):
             with self._get_openvpn_status_mock():
                 options = radiusaccounting_options.copy()
                 options["unique_id"] = "114"
-                radiusaccounting = self._create_radius_accounting(**options)
+                with self.captureOnCommitCallbacks(execute=True):
+                    radiusaccounting = self._create_radius_accounting(**options)
                 radiusaccounting.refresh_from_db()
                 self.assertEqual(
                     radiusaccounting.called_station_id, "CC-CC-CC-CC-CC-0C"
                 )
+
+        with self.subTest("formatted placeholder triggers conversion"):
+            with mock.patch.object(
+                app_settings, "MAC_ADDRESS_FORMAT", "lower-colon"
+            ), self._get_openvpn_status_mock():
+                with self.captureOnCommitCallbacks(execute=True):
+                    session = self._create_radius_accounting(
+                        unique_id="formatted", **radiusaccounting_options
+                    )
+                    session.refresh_from_db()
+                    self.assertEqual(session.called_station_id, "aa:aa:aa:aa:aa:0a")
+                session.refresh_from_db()
+                self.assertEqual(session.called_station_id, "cc:cc:cc:cc:cc:0c")
+
+        with self.subTest("rollback skips conversion"):
+            with mock.patch(
+                "openwisp_radius.tasks.convert_called_station_id.delay"
+            ) as delay:
+                with self.captureOnCommitCallbacks(execute=True), transaction.atomic():
+                    self._create_radius_accounting(
+                        unique_id="rolled-back", **radiusaccounting_options
+                    )
+                    transaction.set_rollback(True)
+                delay.assert_not_called()
 
     def test_multiple_accounting_sessions(self):
         radiusaccounting_options = _RADACCT.copy()
@@ -179,6 +205,20 @@ class TestRadiusAccounting(FileMixin, BaseTestCase):
             self.assertEqual(radiusaccounting1.terminate_cause, "Session-Timeout")
             self.assertEqual(radiusaccounting1.stop_time, radiusaccounting1.update_time)
             self.assertEqual(radiusaccounting2.stop_time, None)
+
+        with self.subTest("previous session used a different MAC format"):
+            data = dict(
+                radiusaccounting_options,
+                username="legacy",
+                calling_station_id="bb:bb:bb:bb:bb:0b",
+            )
+            with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "lower-hyphen"):
+                previous = self._create_radius_accounting(unique_id="legacy", **data)
+            with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon"):
+                self._create_radius_accounting(unique_id="new", **data)
+            previous.refresh_from_db()
+            self.assertEqual(previous.calling_station_id, "bb-bb-bb-bb-bb-0b")
+            self.assertEqual(previous.terminate_cause, "Session-Timeout")
 
     def test_radius_accounting_closed_signal_on_commit(self):
         radiusaccounting_options = _RADACCT.copy()

@@ -399,6 +399,23 @@ class TestFreeradiusApi(AcctMixin, ApiTokenMixin, BaseTestCase):
         )
         self.assertEqual(response.status_code, 401)
 
+    def test_legacy_station_id_cleanup(self):
+        data = self.acct_post_data
+        data["called_station_id"] = "aB-CD-ef-01-23-45:Guest-WiFi"
+        session = self._create_radius_accounting(**data)
+        data.update(
+            status_type="Accounting-On",
+            called_station_id="ab:cd:ef:01:23:45:guest-wifi",
+        )
+        with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon"):
+            self.assertEqual(self.post_json(data).status_code, 200)
+            session.refresh_from_db()
+            self.assertIsNone(session.stop_time)
+            data["called_station_id"] = "ab:cd:ef:01:23:45:Guest-WiFi"
+            self.assertEqual(self.post_json(data).status_code, 200)
+            session.refresh_from_db()
+            self.assertIsNotNone(session.stop_time)
+
     def test_station_id_format(self):
         for model in (RadiusAccounting, RadiusPostAuth):
             for style, expected in (
@@ -1907,6 +1924,18 @@ class TestTransactionFreeradiusApi(
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.data["control:Auth-Type"], "Accept")
 
+        with self.subTest("Re-authentication after enabling MAC formatting"):
+            with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon"):
+                response = self._authorize_user(
+                    auth_header=self.auth_header,
+                    extra_payload={
+                        "called_station_id": "00:27:22:f3:fa:f1:hostname",
+                        "calling_station_id": "5C-7D-C1-72-A7-3B",
+                    },
+                )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.data["control:Auth-Type"], "Accept")
+
         simultaneous_use_check.refresh_from_db(fields=["value"])
         with self.subTest("Authorization from different device on same NAS is denied"):
             # User already has one open session (at the limit of 1)
@@ -2266,6 +2295,15 @@ class TestMacAddressRoaming(AcctMixin, ApiTokenMixin, BaseTransactionTestCase):
                     "CoovaChilli-Max-Total-Octets": 1487813647,
                 },
             )
+
+        with self.subTest("Roaming with a session created before formatting"):
+            with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon"):
+                response = self._authorize_user(
+                    username="00:11:22:33:44:55", password="00:11:22:33:44:55"
+                )
+            self.assertEqual(response.status_code, 200)
+            self.assertIsNotNone(response.data)
+            self.assertEqual(response.data["control:Auth-Type"], "Accept")
         OrganizationRadiusSettings.objects.update(mac_addr_roaming_enabled=False)
 
     def test_mac_addr_roaming_accounting_view(self):

@@ -686,7 +686,10 @@ For example, with ``OPENWISP_RADIUS_MAC_ADDRESS_FORMAT = "lower-colon"``,
 ``AA-BB-CC-DD-EE-FF:Guest-WiFi`` becomes ``aa:bb:cc:dd:ee:ff:Guest-WiFi``.
 Only colon-separated or hyphen-separated MAC addresses are converted.
 Other identifiers and SSID suffixes retain their original spelling.
-Changing this setting does not rewrite existing records.
+Changing this setting does not rewrite existing records. When formatting
+is enabled, roaming, reauthentication, NAS restart cleanup and called
+station ID conversion also match previously stored MAC addresses
+regardless of case or separator. SSID suffixes must still match exactly.
 
 ``OPENWISP_RADIUS_MAC_ADDR_ROAMING_ENABLED``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

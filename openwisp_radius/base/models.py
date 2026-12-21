@@ -21,6 +21,8 @@ from django.core.mail import send_mail
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import models, transaction
 from django.db.models import JSONField, ProtectedError, Q
+from django.db.models.functions import Substr
+from django.db.models.lookups import Exact
 from django.utils import timezone
 from django.utils.crypto import get_random_string
 from django.utils.formats import number_format
@@ -361,18 +363,21 @@ class AbstractRadiusReply(
 
 
 class StationIdMixin:
-    @staticmethod
-    def format_station_id(value):
-        style = app_settings.MAC_ADDRESS_FORMAT
-        if not style or not value:
-            return value
-        match = re.fullmatch(
-            r"([0-9a-f]{2}([:-])(?:[0-9a-f]{2}\2){4}[0-9a-f]{2})(:.*)?",
-            value,
-            re.I,
-        )
+    _station_mac = re.compile(
+        r"([0-9a-f]{2}([:-])(?:[0-9a-f]{2}\2){4}[0-9a-f]{2})(:.*)?", re.I
+    )
+
+    @classmethod
+    def _match_station_mac(cls, value):
+        if app_settings.MAC_ADDRESS_FORMAT and value:
+            return cls._station_mac.fullmatch(value)
+
+    @classmethod
+    def format_station_id(cls, value):
+        match = cls._match_station_mac(value)
         if not match:
             return value
+        style = app_settings.MAC_ADDRESS_FORMAT
         address, separator, suffix = match.groups()
         address = address.upper() if style.startswith("upper") else address.lower()
         target = ":" if style.endswith("colon") else "-"
@@ -687,6 +692,33 @@ class AbstractRadiusAccounting(StationIdMixin, OrgMixin, models.Model):
             session.save()
 
     @classmethod
+    def station_id_query(cls, field, value):
+        """Match legacy MAC spellings without changing the case of an SSID."""
+        match = cls._match_station_mac(value)
+        if not match:
+            return Q(**{field: value})
+        address, separator, suffix = match.groups()
+        query = Q()
+        for target in (":", "-"):
+            variant = address.replace(separator, target) + (suffix or "")
+            query |= Q(**{f"{field}__iexact": variant})
+        if suffix:
+            query &= Q(Exact(Substr(field, len(address) + 1), suffix))
+        return query
+
+    def needs_station_conversion(self):
+        if not self.called_station_id or not app_settings.CALLED_STATION_IDS:
+            return False
+        station_id = self.format_station_id(self.called_station_id)
+        # Slug keys are supported for older configurations.
+        for key in (str(self.organization_id), self.organization.slug):
+            config = app_settings.CALLED_STATION_IDS.get(key, {})
+            for placeholder in config.get("unconverted_ids", []):
+                if self.format_station_id(placeholder) == station_id:
+                    return True
+        return False
+
+    @classmethod
     def _close_stale_sessions_on_nas_boot(cls, called_station_id, organization_id=None):
         """
         Called during RADIUS Accounting-On.
@@ -694,7 +726,7 @@ class AbstractRadiusAccounting(StationIdMixin, OrgMixin, models.Model):
         if not called_station_id:
             return 0
         sessions = cls.objects.filter(
-            called_station_id=cls.format_station_id(called_station_id),
+            cls.station_id_query("called_station_id", called_station_id),
             stop_time__isnull=True,
         )
         if organization_id:
