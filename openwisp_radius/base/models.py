@@ -2,6 +2,7 @@ import csv
 import ipaddress
 import logging
 import os
+import re
 import string
 from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -359,7 +360,45 @@ class AbstractRadiusReply(
         return self.username
 
 
-class AbstractRadiusAccounting(OrgMixin, models.Model):
+class StationIdMixin:
+    @staticmethod
+    def format_station_id(value):
+        style = app_settings.MAC_ADDRESS_FORMAT
+        if not style or not value:
+            return value
+        match = re.fullmatch(
+            r"([0-9a-f]{2}([:-])(?:[0-9a-f]{2}\2){4}[0-9a-f]{2})(:.*)?",
+            value,
+            re.I,
+        )
+        if not match:
+            return value
+        address, separator, suffix = match.groups()
+        address = address.upper() if style.startswith("upper") else address.lower()
+        target = ":" if style.endswith("colon") else "-"
+        return address.replace(separator, target) + (suffix or "")
+
+    def _format_station_ids(self, update_fields=None):
+        if not app_settings.MAC_ADDRESS_FORMAT:
+            return
+        deferred = self.get_deferred_fields()
+        for field in ("called_station_id", "calling_station_id"):
+            if update_fields is not None and field not in update_fields:
+                continue
+            if field not in deferred:
+                setattr(self, field, self.format_station_id(getattr(self, field)))
+
+    def clean(self):
+        super().clean()
+        self._format_station_ids()
+
+    def save(self, *args, **kwargs):
+        # REST framework's ModelSerializer saves without calling clean().
+        self._format_station_ids(kwargs.get("update_fields"))
+        return super().save(*args, **kwargs)
+
+
+class AbstractRadiusAccounting(StationIdMixin, OrgMixin, models.Model):
     session_id = models.CharField(
         verbose_name=_("session ID"),
         max_length=64,
@@ -648,12 +687,18 @@ class AbstractRadiusAccounting(OrgMixin, models.Model):
             session.save()
 
     @classmethod
-    def _close_stale_sessions_on_nas_boot(cls, called_station_id):
+    def _close_stale_sessions_on_nas_boot(cls, called_station_id, organization_id=None):
         """
         Called during RADIUS Accounting-On.
         """
         if not called_station_id:
             return 0
+        sessions = cls.objects.filter(
+            called_station_id=cls.format_station_id(called_station_id),
+            stop_time__isnull=True,
+        )
+        if organization_id:
+            sessions = sessions.filter(organization_id=organization_id)
         stop_time = now()
         closed_count = 0
         batch_size = 1000
@@ -661,12 +706,7 @@ class AbstractRadiusAccounting(OrgMixin, models.Model):
         while has_more_sessions:
             with transaction.atomic():
                 closed_sessions = list(
-                    cls.objects.select_for_update()
-                    .filter(
-                        called_station_id=called_station_id,
-                        stop_time__isnull=True,
-                    )
-                    .only(
+                    sessions.select_for_update().only(
                         "unique_id",
                         "username",
                         "organization_id",
@@ -927,7 +967,7 @@ class AbstractRadiusGroupReply(
         return str(self.groupname)
 
 
-class AbstractRadiusPostAuth(OrgMixin, UUIDModel):
+class AbstractRadiusPostAuth(StationIdMixin, OrgMixin, UUIDModel):
     username = models.CharField(verbose_name=_("username"), max_length=64)
     password = models.CharField(
         verbose_name=_("password"), max_length=64, db_column="pass", blank=True

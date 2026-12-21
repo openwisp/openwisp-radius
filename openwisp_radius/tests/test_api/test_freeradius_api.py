@@ -399,6 +399,69 @@ class TestFreeradiusApi(AcctMixin, ApiTokenMixin, BaseTestCase):
         )
         self.assertEqual(response.status_code, 401)
 
+    def test_station_id_format(self):
+        for model in (RadiusAccounting, RadiusPostAuth):
+            for style, expected in (
+                (None, "aB-CD-ef-01-23-45"),
+                ("upper-colon", "AB:CD:EF:01:23:45"),
+                ("lower-colon", "ab:cd:ef:01:23:45"),
+                ("upper-hyphen", "AB-CD-EF-01-23-45"),
+                ("lower-hyphen", "ab-cd-ef-01-23-45"),
+            ):
+                with self.subTest(model=model, style=style):
+                    record = model(
+                        called_station_id="aB-CD-ef-01-23-45:Guest-WiFi",
+                        calling_station_id="aB-CD-ef-01-23-45",
+                    )
+                    with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", style):
+                        record.clean()
+                    self.assertEqual(record.called_station_id, expected + ":Guest-WiFi")
+                    self.assertEqual(record.calling_station_id, expected)
+
+    @mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "lower-colon")
+    def test_unchanged_station_ids(self):
+        for value in (None, "", "Router", "AA-BB-CC-DD-EE-FF00"):
+            with self.subTest(value=value):
+                record = RadiusPostAuth(called_station_id=value)
+                record.clean()
+                self.assertEqual(record.called_station_id, value)
+
+    @mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-hyphen")
+    @mock.patch("openwisp_radius.receivers.send_login_email.delay")
+    def test_station_id_writes(self, send_login_email):
+        params = self._get_postauth_params(calling_station_id="ab:cd:ef:01:23:45")
+        response = self.client.post(
+            reverse("radius:postauth"), params, HTTP_AUTHORIZATION=self.auth_header
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(
+            RadiusPostAuth.objects.get().calling_station_id, "AB-CD-EF-01-23-45"
+        )
+        data = self._prep_start_acct_data()
+        self.assertEqual(self.post_json(data).status_code, 201)
+        session = RadiusAccounting.objects.get()
+        self.assertEqual(session.calling_station_id, "5C-7D-C1-72-A7-3B")
+        data.update(
+            status_type="Interim-Update", called_station_id="aa:bb:cc:dd:ee:ff:Guest"
+        )
+        self.assertEqual(self.post_json(data).status_code, 200)
+        session.refresh_from_db()
+        self.assertEqual(session.called_station_id, "AA-BB-CC-DD-EE-FF:Guest")
+        other = self._create_radius_accounting(
+            organization=self._create_org(name="org2", slug="org2"),
+            unique_id="other-session",
+            session_id="other",
+            username="other",
+            nas_ip_address="192.168.1.1",
+            called_station_id=session.called_station_id,
+        )
+        data["status_type"] = "Accounting-On"
+        self.assertEqual(self.post_json(data).status_code, 200)
+        session.refresh_from_db()
+        self.assertIsNotNone(session.stop_time)
+        other.refresh_from_db()
+        self.assertIsNone(other.stop_time)
+
     def test_postauth_accept_201(self):
         self.assertEqual(RadiusPostAuth.objects.all().count(), 0)
         params = self._get_postauth_params()

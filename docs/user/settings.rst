@@ -668,6 +668,26 @@ organization radius settings section of the admin interface.
 .. image:: ../images/organization_sms_verification_setting.png
     :alt: SMS verification enabled
 
+``OPENWISP_RADIUS_MAC_ADDRESS_FORMAT``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**Default**: ``None``
+
+By default, accounting and post-authentication records retain the station
+IDs supplied by the NAS. Set this option to normalize MAC addresses in
+``called_station_id`` and ``calling_station_id`` when records are saved.
+
+- ``upper-colon`` produces ``AA:BB:CC:DD:EE:FF``
+- ``lower-colon`` produces ``aa:bb:cc:dd:ee:ff``
+- ``upper-hyphen`` produces ``AA-BB-CC-DD-EE-FF``
+- ``lower-hyphen`` produces ``aa-bb-cc-dd-ee-ff``
+
+For example, with ``OPENWISP_RADIUS_MAC_ADDRESS_FORMAT = "lower-colon"``,
+``AA-BB-CC-DD-EE-FF:Guest-WiFi`` becomes ``aa:bb:cc:dd:ee:ff:Guest-WiFi``.
+Only colon-separated or hyphen-separated MAC addresses are converted.
+Other identifiers and SSID suffixes retain their original spelling.
+Changing this setting does not rewrite existing records.
+
 ``OPENWISP_RADIUS_MAC_ADDR_ROAMING_ENABLED``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
