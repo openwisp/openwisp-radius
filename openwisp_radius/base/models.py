@@ -362,6 +362,13 @@ class AbstractRadiusReply(
         return self.username
 
 
+class _StationSuffix(Substr):
+    def as_mysql(self, compiler, connection, **extra_context):
+        # MySQL's default text collation ignores case even for exact lookups.
+        sql, params = self.as_sql(compiler, connection, **extra_context)
+        return f"CAST({sql} AS BINARY)", params
+
+
 class StationIdMixin:
     _station_mac = re.compile(
         r"([0-9a-f]{2}([:-])(?:[0-9a-f]{2}\2){4}[0-9a-f]{2})(:.*)?", re.I
@@ -703,20 +710,24 @@ class AbstractRadiusAccounting(StationIdMixin, OrgMixin, models.Model):
             variant = address.replace(separator, target) + (suffix or "")
             query |= Q(**{f"{field}__iexact": variant})
         if suffix:
-            query &= Q(Exact(Substr(field, len(address) + 1), suffix))
+            query &= Q(Exact(_StationSuffix(field, len(address) + 1), suffix))
         return query
 
-    def needs_station_conversion(self):
-        if not self.called_station_id or not app_settings.CALLED_STATION_IDS:
+    @classmethod
+    def is_station_placeholder(cls, organization, value):
+        if not value or not app_settings.CALLED_STATION_IDS:
             return False
-        station_id = self.format_station_id(self.called_station_id)
+        station_id = cls.format_station_id(value)
         # Slug keys are supported for older configurations.
-        for key in (str(self.organization_id), self.organization.slug):
+        for key in (str(organization.pk), organization.slug):
             config = app_settings.CALLED_STATION_IDS.get(key, {})
             for placeholder in config.get("unconverted_ids", []):
-                if self.format_station_id(placeholder) == station_id:
+                if cls.format_station_id(placeholder) == station_id:
                     return True
         return False
+
+    def needs_station_conversion(self):
+        return self.is_station_placeholder(self.organization, self.called_station_id)
 
     @classmethod
     def _close_stale_sessions_on_nas_boot(cls, called_station_id, organization_id=None):

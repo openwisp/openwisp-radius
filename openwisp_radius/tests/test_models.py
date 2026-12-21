@@ -214,8 +214,20 @@ class TestRadiusAccounting(FileMixin, BaseTestCase):
             )
             with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "lower-hyphen"):
                 previous = self._create_radius_accounting(unique_id="legacy", **data)
+            other = self._create_org(name="other", slug="other")
             with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon"):
-                self._create_radius_accounting(unique_id="new", **data)
+                with catch_signal(radius_accounting_closed) as handler:
+                    with self.captureOnCommitCallbacks(execute=True):
+                        self._create_radius_accounting(
+                            unique_id="other", **dict(data, organization=other)
+                        )
+                    previous.refresh_from_db()
+                    self.assertIsNone(previous.stop_time)
+                    handler.assert_not_called()
+                    with self.captureOnCommitCallbacks(execute=True):
+                        self._create_radius_accounting(unique_id="new", **data)
+                    handler.assert_called_once()
+                    self.assertEqual(handler.call_args.kwargs["instance"], previous)
             previous.refresh_from_db()
             self.assertEqual(previous.calling_station_id, "bb-bb-bb-bb-bb-0b")
             self.assertEqual(previous.terminate_cause, "Session-Timeout")

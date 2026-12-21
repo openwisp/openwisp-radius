@@ -931,6 +931,24 @@ class TestFreeradiusApi(AcctMixin, ApiTokenMixin, BaseTestCase):
             ra.refresh_from_db()
             self.assertEqual(ra.called_station_id, "00-00-11-11-22-22")
 
+        for incoming, expected in (
+            ("00-27-22-F3-FA-F1:hostname", "00:00:11:11:22:22"),
+            ("00:27:22:f3:fa:f1:hostname", "00:00:11:11:22:22"),
+            ("00:27:22:f3:fa:f1:HostName", "00:27:22:f3:fa:f1:HostName"),
+            ("AA-BB-CC-DD-EE-FF", "aa:bb:cc:dd:ee:ff"),
+        ):
+            with self.subTest(incoming=incoming), mock.patch.object(
+                app_settings, "MAC_ADDRESS_FORMAT", "lower-colon"
+            ):
+                ra.called_station_id = "00:00:11:11:22:22"
+                ra.save()
+                data = self.acct_post_data
+                data.update(status_type="Interim-Update", called_station_id=incoming)
+                response = self.post_json(self._get_accounting_params(**data))
+                self.assertEqual(response.status_code, 200)
+                ra.refresh_from_db()
+                self.assertEqual(ra.called_station_id, expected)
+
         with self.subTest("should overwrite if different called station ID"):
             ra.called_station_id = "00-00-11-11-22-22"
             ra.save()
@@ -1935,6 +1953,18 @@ class TestTransactionFreeradiusApi(
                 )
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.data["control:Auth-Type"], "Accept")
+
+        with self.subTest("SSID differing only in case is a different network"):
+            with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon"):
+                response = self._authorize_user(
+                    auth_header=self.auth_header,
+                    extra_payload={
+                        "called_station_id": "00:27:22:f3:fa:f1:HostName",
+                        "calling_station_id": "5C-7D-C1-72-A7-3B",
+                    },
+                )
+            self.assertEqual(response.status_code, 401)
+            self.assertEqual(response.data["control:Auth-Type"], "Reject")
 
         simultaneous_use_check.refresh_from_db(fields=["value"])
         with self.subTest("Authorization from different device on same NAS is denied"):
