@@ -1,9 +1,11 @@
 from datetime import timedelta
 from unittest import mock
+from uuid import uuid4
 
 from allauth.account.models import EmailAddress
 from celery import Celery
 from celery.contrib.testing.worker import start_worker
+from celery.exceptions import SoftTimeLimitExceeded
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import mail, management
@@ -15,6 +17,8 @@ from openwisp_radius import tasks
 from openwisp_utils.tests import capture_any_output, capture_stdout
 
 from .. import settings as app_settings
+from ..coa import ChangeOfAuthorizationManager
+from ..radclient.client import RadClient
 from ..utils import load_model
 from . import _RADACCT, FileMixin
 from .mixins import BaseTestCase
@@ -34,6 +38,46 @@ class TestTasks(FileMixin, BaseTestCase):
         app.config_from_object("django.conf:settings", namespace="CELERY")
         app.autodiscover_tasks()
         cls.celery_worker = start_worker(app)
+
+    def _create_radius_accounting_session(
+        self, organization, nas_ip_address, unique_id
+    ):
+        options = _RADACCT.copy()
+        options.update(
+            {
+                "organization": organization,
+                "nas_ip_address": nas_ip_address,
+                "unique_id": unique_id,
+            }
+        )
+        return self._create_radius_accounting(**options)
+
+    def test_process_radius_batch_logs_missing_batch_and_returns(self):
+        batch_id = uuid4()
+
+        with mock.patch("openwisp_radius.tasks.logger.warning") as mocked_warning:
+            result = tasks.process_radius_batch(batch_id=batch_id)
+
+        self.assertEqual(result, None)
+        mocked_warning.assert_called_once()
+        self.assertIn(
+            f'process_radius_batch("{batch_id}") failed', mocked_warning.call_args[0][0]
+        )
+
+    @mock.patch.object(RadiusBatch, "process")
+    def test_process_radius_batch_logs_soft_time_limit(self, mocked_process):
+        batch = self._create_radius_batch(
+            strategy="prefix", prefix="test-soft-limit", name="soft-limit"
+        )
+        mocked_process.side_effect = SoftTimeLimitExceeded()
+
+        with mock.patch("openwisp_radius.tasks.logger.error") as mocked_error:
+            result = tasks.process_radius_batch(batch_id=batch.pk)
+
+        self.assertEqual(result, None)
+        mocked_process.assert_called_once_with(number_of_users=None, is_async=True)
+        mocked_error.assert_called_once()
+        self.assertIn(f"ID: {batch.pk}", mocked_error.call_args[0][0])
 
     @freeze_time("1998-01-28")
     def _get_user_from_radius_batch(self, **kwargs):
@@ -403,3 +447,254 @@ class TestTasks(FileMixin, BaseTestCase):
         tasks.delete_inactive_users.delay()
         self.assertEqual(User.objects.filter(id__in=[admin.id, user1.id]).count(), 2)
         self.assertEqual(User.objects.filter(id__in=[user2.id, user3.id]).count(), 0)
+
+    @mock.patch.object(RadClient, "perform_disconnect", return_value=True)
+    def test_disconnect_organization_sessions(self, mocked_disconnect):
+        org = self._get_org()
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
+        self._create_nas(
+            name="10.8.0.0/24",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        session = self._create_radius_accounting_session(
+            org, "10.8.0.1", "disconnect-1"
+        )
+        org.is_active = False
+        org.save()
+        tasks.disconnect_organization_sessions.delay(organization_id=str(org.pk))
+
+        session.refresh_from_db()
+        self.assertNotEqual(session.stop_time, None)
+        self.assertEqual(session.terminate_cause, "Admin-Reset")
+        mocked_disconnect.assert_called_once_with({"User-Name": session.username})
+
+    def test_disconnect_session_returns_false_when_nas_rejects_request(self):
+        org = self._get_org()
+        session = self._create_radius_accounting_session(
+            org, "10.8.0.1", "disconnect-rejected"
+        )
+
+        with (
+            mock.patch.object(
+                ChangeOfAuthorizationManager,
+                "get_radsecret_from_radacct",
+                return_value="testing123",
+            ),
+            mock.patch("openwisp_radius.coa.RadClient") as mocked_radclient,
+            mock.patch("openwisp_radius.coa.logger.warning") as mocked_warning,
+        ):
+            mocked_radclient.return_value.perform_disconnect.return_value = False
+            result = ChangeOfAuthorizationManager().disconnect_session(session)
+
+        self.assertEqual(result, False)
+        mocked_warning.assert_called_once_with(
+            f'Failed to disconnect "{session.unique_id}".'
+        )
+        mocked_radclient.assert_called_once_with(
+            host=session.nas_ip_address, radsecret="testing123"
+        )
+        mocked_radclient.return_value.perform_disconnect.assert_called_once_with(
+            {"User-Name": session.username}
+        )
+
+    @mock.patch.object(RadClient, "perform_disconnect")
+    def test_disconnect_organization_sessions_coa_disabled(self, mocked_disconnect):
+        org = self._get_org()
+        org.radius_settings.coa_enabled = False
+        org.radius_settings.save()
+        session = self._create_radius_accounting_session(
+            org, "10.8.0.1", "disconnect-2"
+        )
+        org.is_active = False
+        org.save()
+        tasks.disconnect_organization_sessions.delay(organization_id=str(org.pk))
+
+        session.refresh_from_db()
+        self.assertEqual(session.stop_time, None)
+        mocked_disconnect.assert_not_called()
+
+    @mock.patch.object(ChangeOfAuthorizationManager, "disconnect_session")
+    def test_disconnect_preserves_accounting_stop_received_during_request(
+        self, mocked_disconnect
+    ):
+        org = self._get_org()
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
+        options = _RADACCT.copy()
+        options.update(
+            organization=org,
+            nas_ip_address="10.8.0.1",
+            unique_id="race",
+            start_time=now(),
+        )
+        session = self._create_radius_accounting(**options)
+        org.is_active = False
+        org.save()
+        stop_time = now()
+
+        def receive_stop(session):
+            RadiusAccounting.objects.filter(pk=session.pk).update(
+                stop_time=stop_time, terminate_cause="User-Request"
+            )
+            return True
+
+        mocked_disconnect.side_effect = receive_stop
+        with mock.patch.object(
+            RadiusAccounting, "emit_radius_accounting_closed"
+        ) as emit:
+            tasks.disconnect_organization_sessions(organization_id=str(org.pk))
+        session.refresh_from_db()
+        self.assertEqual(session.stop_time, stop_time)
+        self.assertEqual(session.terminate_cause, "User-Request")
+        emit.assert_not_called()
+
+    @mock.patch.object(RadClient, "perform_disconnect")
+    def test_disconnect_organization_sessions_missing_nas_secret(
+        self, mocked_disconnect
+    ):
+        org = self._get_org()
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
+        session = self._create_radius_accounting_session(
+            org, "10.8.0.1", "disconnect-3"
+        )
+        org.is_active = False
+        org.save()
+        tasks.disconnect_organization_sessions.delay(organization_id=str(org.pk))
+        session.refresh_from_db()
+        self.assertEqual(session.stop_time, None)
+        mocked_disconnect.assert_not_called()
+
+    def test_disconnect_organization_sessions_missing_radius_settings(self):
+        org = self._get_org()
+        org.radius_settings.delete()
+        with self.assertLogs("openwisp_radius.tasks", level="WARNING") as logs:
+            org.is_active = False
+            org.save()
+            tasks.disconnect_organization_sessions.delay(organization_id=str(org.pk))
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("does not have any OpenWISP RADIUS settings", logs.output[0])
+
+    def test_disconnect_organization_sessions_missing_organization(self):
+        organization_id = uuid4()
+
+        with mock.patch("openwisp_radius.tasks.logger.warning") as mocked_warning:
+            tasks.disconnect_organization_sessions(organization_id=str(organization_id))
+
+        mocked_warning.assert_called_once_with(
+            f'Organization "{organization_id}" does not exist. Skipping disconnect.'
+        )
+
+    @mock.patch.object(
+        ChangeOfAuthorizationManager,
+        "disconnect_session",
+        side_effect=[RuntimeError, True],
+    )
+    def test_disconnect_organization_sessions_continues_after_error(
+        self, mocked_disconnect
+    ):
+        org = self._get_org()
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
+        org.is_active = False
+        org.save()
+        failed_session = self._create_radius_accounting_session(
+            org, "10.8.0.1", "disconnect-error"
+        )
+        closed_session = self._create_radius_accounting_session(
+            org, "10.8.0.1", "disconnect-success"
+        )
+        with self.assertLogs("openwisp_radius.tasks", level="ERROR"):
+            tasks.disconnect_organization_sessions.delay(organization_id=str(org.pk))
+        failed_session.refresh_from_db()
+        closed_session.refresh_from_db()
+        self.assertEqual(failed_session.stop_time, None)
+        self.assertNotEqual(closed_session.stop_time, None)
+        self.assertEqual(mocked_disconnect.call_count, 2)
+
+    @mock.patch.object(RadClient, "perform_disconnect", return_value=True)
+    @mock.patch.object(ChangeOfAuthorizationManager, "get_radsecret_from_radacct")
+    def test_disconnect_organization_sessions_partial_failure(
+        self, mocked_get_secret, mocked_disconnect
+    ):
+        org = self._get_org()
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
+
+        working_session = self._create_radius_accounting_session(
+            org, "10.8.0.1", "disconnect-4"
+        )
+        unreachable_session = self._create_radius_accounting_session(
+            org, "10.9.0.1", "disconnect-5"
+        )
+        org.is_active = False
+        org.save()
+
+        def get_secret_side_effect(rad_acct):
+            if rad_acct.pk == working_session.pk:
+                return "testing123"
+            return None
+
+        mocked_get_secret.side_effect = get_secret_side_effect
+        tasks.disconnect_organization_sessions.delay(organization_id=str(org.pk))
+        working_session.refresh_from_db()
+        unreachable_session.refresh_from_db()
+        self.assertEqual(working_session.stop_time is not None, True)
+        self.assertEqual(working_session.terminate_cause, "Admin-Reset")
+        self.assertEqual(unreachable_session.stop_time, None)
+        mocked_disconnect.assert_called_once_with(
+            {"User-Name": working_session.username}
+        )
+
+    @mock.patch("openwisp_radius.tasks.DISCONNECT_BATCH_SIZE", 2)
+    @mock.patch.object(RadClient, "perform_disconnect", return_value=True)
+    @mock.patch.object(ChangeOfAuthorizationManager, "get_radsecret_from_radacct")
+    def test_disconnect_organization_sessions_batches_bulk_updates(
+        self, mocked_get_secret, mocked_disconnect
+    ):
+        org = self._get_org()
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
+        mocked_get_secret.return_value = "testing123"
+        sessions = [
+            self._create_radius_accounting_session(org, "10.8.0.1", f"batch-{index}")
+            for index in range(3)
+        ]
+        org.is_active = False
+        org.save()
+        tasks.disconnect_organization_sessions.delay(organization_id=str(org.pk))
+        for session in sessions:
+            session.refresh_from_db()
+            self.assertNotEqual(session.stop_time, None)
+            self.assertEqual(session.terminate_cause, "Admin-Reset")
+        self.assertEqual(mocked_disconnect.call_count, 3)
+
+    @mock.patch.object(RadClient, "perform_disconnect")
+    def test_disconnect_organization_sessions_reenabled_is_noop(
+        self, mocked_disconnect
+    ):
+        org = self._get_org()
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
+        self._create_nas(
+            name="10.8.0.0/24",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        session = self._create_radius_accounting_session(
+            org, "10.8.0.1", "disconnect-6"
+        )
+        org.is_active = False
+        org.save()
+        org.is_active = True
+        org.save()
+        tasks.disconnect_organization_sessions.delay(organization_id=str(org.pk))
+        session.refresh_from_db()
+        self.assertEqual(session.stop_time, None)
+        mocked_disconnect.assert_not_called()
