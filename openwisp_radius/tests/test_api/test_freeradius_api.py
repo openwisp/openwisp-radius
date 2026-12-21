@@ -1990,6 +1990,23 @@ class TestTransactionFreeradiusApi(
                 "Reject",
             )
 
+        with self.subTest(
+            "An open session without a calling MAC counts toward the limit"
+        ):
+            RadiusAccounting.objects.filter(unique_id="test_session_1").update(
+                calling_station_id=None
+            )
+            with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon"):
+                response = self._authorize_user(
+                    auth_header=self.auth_header,
+                    extra_payload={
+                        "called_station_id": self.acct_post_data["called_station_id"],
+                        "calling_station_id": self.acct_post_data["calling_station_id"],
+                    },
+                )
+            self.assertEqual(response.status_code, 401)
+            self.assertEqual(response.data["control:Auth-Type"], "Reject")
+
         with self.subTest("Closed sessions are ignored"):
             # Keep limit at 1 and Close all previously open sessions
             RadiusAccounting.objects.filter(stop_time=None).update(

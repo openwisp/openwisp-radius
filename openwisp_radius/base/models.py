@@ -730,7 +730,11 @@ class AbstractRadiusAccounting(StationIdMixin, OrgMixin, models.Model):
             and not suffix
             and connections[cls.objects.db].features.supports_expression_indexes
         ):
-            return Q(In(Upper(field), [variant.upper() for variant in variants]))
+            # Keep NULL station IDs in the session count when exclude() negates this.
+            return Q(
+                In(Upper(field), [variant.upper() for variant in variants]),
+                calling_station_id__isnull=False,
+            )
         query = Q()
         for variant in variants:
             query |= Q(**{f"{field}__iexact": variant + (suffix or "")})
