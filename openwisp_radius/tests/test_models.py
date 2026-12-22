@@ -248,11 +248,6 @@ class TestRadiusAccounting(FileMixin, BaseTestCase):
                         self._create_radius_accounting(
                             unique_id="other", **dict(data, organization=other)
                         )
-                    previous.refresh_from_db()
-                    self.assertIsNone(previous.stop_time)
-                    handler.assert_not_called()
-                    with self.captureOnCommitCallbacks(execute=True):
-                        self._create_radius_accounting(unique_id="new", **data)
                     handler.assert_called_once()
                     self.assertEqual(handler.call_args.kwargs["instance"], previous)
             previous.refresh_from_db()

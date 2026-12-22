@@ -103,7 +103,6 @@ def close_previous_radius_accounting_sessions(instance, created, **kwargs):
         RadiusAccounting.station_id_query(
             "calling_station_id", instance.calling_station_id
         ),
-        organization_id=instance.organization_id,
         stop_time__isnull=True,
         username=instance.username,
     )

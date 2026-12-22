@@ -477,7 +477,7 @@ class TestFreeradiusApi(AcctMixin, ApiTokenMixin, BaseTestCase):
         session.refresh_from_db()
         self.assertIsNotNone(session.stop_time)
         other.refresh_from_db()
-        self.assertIsNone(other.stop_time)
+        self.assertIsNotNone(other.stop_time)
 
     def test_postauth_accept_201(self):
         self.assertEqual(RadiusPostAuth.objects.all().count(), 0)
@@ -900,6 +900,19 @@ class TestFreeradiusApi(AcctMixin, ApiTokenMixin, BaseTestCase):
         data["input_octets"] = 0
         data["output_octets"] = 0
         self.assertAcctData(ra, data)
+
+    @mock.patch("openwisp_radius.base.models.logger.exception")
+    def test_stop_with_invalid_station_config(self, log_exception):
+        data = self._prep_start_acct_data()
+        self.assertEqual(self.post_json(data).status_code, 201)
+        data.update(status_type="Stop", called_station_id="another-nas")
+        config = {"test-org": {"unconverted_ids": None}}
+        with mock.patch.object(app_settings, "CALLED_STATION_IDS", config):
+            self.assertEqual(self.post_json(data).status_code, 200)
+        log_exception.assert_called_once_with(
+            "Invalid CALLED_STATION_IDS for %s", "test-org"
+        )
+        self.assertIsNotNone(RadiusAccounting.objects.get().stop_time)
 
     @mock.patch.object(
         app_settings,

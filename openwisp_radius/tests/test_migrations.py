@@ -34,6 +34,27 @@ OrganizationUser = swapper.load_model("openwisp_users", "OrganizationUser")
 
 
 class TestMigrationGraph(TestCase):
+    def test_calling_station_index(self):
+        migration = importlib.import_module(
+            "openwisp_radius.migrations.0053_radiusaccounting_calling_upper_stop"
+        ).Migration
+        self.assertFalse(migration.atomic)
+        operation = migration.operations[0]
+        state = MagicMock(apps=apps)
+        for vendor, options in (("postgresql", {"concurrently": True}), ("sqlite", {})):
+            with self.subTest(vendor=vendor):
+                editor = MagicMock()
+                editor.connection.alias = connection.alias
+                editor.connection.vendor = vendor
+                operation.database_forwards("openwisp_radius", editor, state, state)
+                editor.add_index.assert_called_once_with(
+                    RadiusAccounting, operation.index, **options
+                )
+                operation.database_backwards("openwisp_radius", editor, state, state)
+                editor.remove_index.assert_called_once_with(
+                    RadiusAccounting, operation.index, **options
+                )
+
     def test_freeradius_initial_migration_remains_addressable(self):
         loader = MigrationLoader(connection, ignore_no_migrations=True)
         app_label = "openwisp_radius"

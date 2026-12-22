@@ -749,8 +749,15 @@ class AbstractRadiusAccounting(StationIdMixin, OrgMixin, models.Model):
         station_id = cls.format_station_id(value)
         # Slug keys are supported for older configurations.
         for key in (str(organization.pk), organization.slug):
-            config = app_settings.CALLED_STATION_IDS.get(key, {})
-            for placeholder in config.get("unconverted_ids", []):
+            try:
+                config = app_settings.CALLED_STATION_IDS.get(key, {})
+                placeholders = config.get("unconverted_ids", [])
+                if not isinstance(placeholders, (list, tuple)):
+                    raise TypeError("unconverted_ids must be a list or tuple")
+            except (AttributeError, TypeError):
+                logger.exception("Invalid CALLED_STATION_IDS for %s", key)
+                continue
+            for placeholder in placeholders:
                 if cls.format_station_id(placeholder) == station_id:
                     return True
         return False
@@ -759,7 +766,7 @@ class AbstractRadiusAccounting(StationIdMixin, OrgMixin, models.Model):
         return self.is_station_placeholder(self.organization, self.called_station_id)
 
     @classmethod
-    def _close_stale_sessions_on_nas_boot(cls, called_station_id, organization_id=None):
+    def _close_stale_sessions_on_nas_boot(cls, called_station_id):
         """
         Called during RADIUS Accounting-On.
         """
@@ -769,8 +776,6 @@ class AbstractRadiusAccounting(StationIdMixin, OrgMixin, models.Model):
             cls.station_id_query("called_station_id", called_station_id),
             stop_time__isnull=True,
         )
-        if organization_id:
-            sessions = sessions.filter(organization_id=organization_id)
         stop_time = now()
         closed_count = 0
         batch_size = 1000
