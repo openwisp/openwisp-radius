@@ -114,6 +114,53 @@ class TestBaseCounter(TestCounterMixin, BaseTransactionTestCase):
             self.assertEqual(str(datetime.fromtimestamp(start)), "2021-10-22 00:00:00")
             self.assertEqual(str(datetime.fromtimestamp(end)), "2021-11-22 00:00:00")
 
+        with self.subTest("monthly_subscription last day of shorter month"):
+            user.date_joined = datetime.fromisoformat("2022-01-31 12:34:58")
+            user.save(update_fields=["date_joined"])
+            for today, expected_start, expected_end in (
+                ("2023-02-28", "2023-02-28", "2023-03-31"),
+                ("2023-03-01", "2023-02-28", "2023-03-31"),
+                ("2023-03-31", "2023-03-31", "2023-04-30"),
+                ("2024-02-28", "2024-01-31", "2024-02-29"),
+                ("2024-02-29", "2024-02-29", "2024-03-31"),
+            ):
+                with self.subTest(today=today), freeze_time(today):
+                    start, end = resets["monthly_subscription"](user)
+                    self.assertEqual(
+                        str(datetime.fromtimestamp(start)), f"{expected_start} 00:00:00"
+                    )
+                    self.assertEqual(
+                        str(datetime.fromtimestamp(end)), f"{expected_end} 00:00:00"
+                    )
+
+        with self.subTest("monthly_subscription day 30 in february"):
+            user.date_joined = datetime.fromisoformat("2023-01-30 12:34:58")
+            user.save(update_fields=["date_joined"])
+            for today, expected_start, expected_end in (
+                ("2023-02-28", "2023-02-28", "2023-03-30"),
+                ("2023-03-01", "2023-02-28", "2023-03-30"),
+            ):
+                with self.subTest(today=today), freeze_time(today):
+                    start, end = resets["monthly_subscription"](user)
+                    self.assertEqual(
+                        str(datetime.fromtimestamp(start)), f"{expected_start} 00:00:00"
+                    )
+                    self.assertEqual(
+                        str(datetime.fromtimestamp(end)), f"{expected_end} 00:00:00"
+                    )
+
+        with self.subTest("monthly_subscription year boundary"):
+            user.date_joined = datetime.fromisoformat("2023-12-31 12:34:58")
+            user.save(update_fields=["date_joined"])
+            with freeze_time("2024-01-01"):
+                start, end = resets["monthly_subscription"](user)
+                self.assertEqual(
+                    str(datetime.fromtimestamp(start)), "2023-12-31 00:00:00"
+                )
+                self.assertEqual(
+                    str(datetime.fromtimestamp(end)), "2024-01-31 00:00:00"
+                )
+
         with self.subTest("never"):
             start, end = resets["never"]()
             self.assertEqual(start, 0)
