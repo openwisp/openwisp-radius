@@ -399,6 +399,86 @@ class TestFreeradiusApi(AcctMixin, ApiTokenMixin, BaseTestCase):
         )
         self.assertEqual(response.status_code, 401)
 
+    def test_legacy_station_id_cleanup(self):
+        data = self.acct_post_data
+        data["called_station_id"] = "aB-CD-ef-01-23-45:Guest-WiFi"
+        session = self._create_radius_accounting(**data)
+        data.update(
+            status_type="Accounting-On",
+            called_station_id="ab:cd:ef:01:23:45:guest-wifi",
+        )
+        with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon"):
+            self.assertEqual(self.post_json(data).status_code, 200)
+            session.refresh_from_db()
+            self.assertIsNone(session.stop_time)
+            data["called_station_id"] = "ab:cd:ef:01:23:45:Guest-WiFi"
+            self.assertEqual(self.post_json(data).status_code, 200)
+            session.refresh_from_db()
+            self.assertIsNotNone(session.stop_time)
+
+    def test_station_id_format(self):
+        for model in (RadiusAccounting, RadiusPostAuth):
+            for style, expected in (
+                (None, "aB-CD-ef-01-23-45"),
+                ("upper-colon", "AB:CD:EF:01:23:45"),
+                ("lower-colon", "ab:cd:ef:01:23:45"),
+                ("upper-hyphen", "AB-CD-EF-01-23-45"),
+                ("lower-hyphen", "ab-cd-ef-01-23-45"),
+            ):
+                with self.subTest(model=model, style=style):
+                    record = model(
+                        called_station_id="aB-CD-ef-01-23-45:Guest-WiFi",
+                        calling_station_id="aB-CD-ef-01-23-45",
+                    )
+                    with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", style):
+                        record.clean()
+                    self.assertEqual(record.called_station_id, expected + ":Guest-WiFi")
+                    self.assertEqual(record.calling_station_id, expected)
+
+    @mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "lower-colon")
+    def test_unchanged_station_ids(self):
+        for value in (None, "", 123, "Router", "AA-BB-CC-DD-EE-FF00"):
+            with self.subTest(value=value):
+                record = RadiusPostAuth(called_station_id=value)
+                record.clean()
+                self.assertEqual(record.called_station_id, value)
+
+    @mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-hyphen")
+    @mock.patch("openwisp_radius.receivers.send_login_email.delay")
+    def test_station_id_writes(self, send_login_email):
+        params = self._get_postauth_params(calling_station_id="ab:cd:ef:01:23:45")
+        response = self.client.post(
+            reverse("radius:postauth"), params, HTTP_AUTHORIZATION=self.auth_header
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(
+            RadiusPostAuth.objects.get().calling_station_id, "AB-CD-EF-01-23-45"
+        )
+        data = self._prep_start_acct_data()
+        self.assertEqual(self.post_json(data).status_code, 201)
+        session = RadiusAccounting.objects.get()
+        self.assertEqual(session.calling_station_id, "5C-7D-C1-72-A7-3B")
+        data.update(
+            status_type="Interim-Update", called_station_id="aa:bb:cc:dd:ee:ff:Guest"
+        )
+        self.assertEqual(self.post_json(data).status_code, 200)
+        session.refresh_from_db()
+        self.assertEqual(session.called_station_id, "AA-BB-CC-DD-EE-FF:Guest")
+        other = self._create_radius_accounting(
+            organization=self._create_org(name="org2", slug="org2"),
+            unique_id="other-session",
+            session_id="other",
+            username="other",
+            nas_ip_address="192.168.1.1",
+            called_station_id=session.called_station_id,
+        )
+        data["status_type"] = "Accounting-On"
+        self.assertEqual(self.post_json(data).status_code, 200)
+        session.refresh_from_db()
+        self.assertIsNotNone(session.stop_time)
+        other.refresh_from_db()
+        self.assertIsNotNone(other.stop_time)
+
     def test_postauth_accept_201(self):
         self.assertEqual(RadiusPostAuth.objects.all().count(), 0)
         params = self._get_postauth_params()
@@ -821,6 +901,19 @@ class TestFreeradiusApi(AcctMixin, ApiTokenMixin, BaseTestCase):
         data["output_octets"] = 0
         self.assertAcctData(ra, data)
 
+    @mock.patch("openwisp_radius.base.models.logger.exception")
+    def test_stop_with_invalid_station_config(self, log_exception):
+        data = self._prep_start_acct_data()
+        self.assertEqual(self.post_json(data).status_code, 201)
+        data.update(status_type="Stop", called_station_id="another-nas")
+        config = {"test-org": {"unconverted_ids": None}}
+        with mock.patch.object(app_settings, "CALLED_STATION_IDS", config):
+            self.assertEqual(self.post_json(data).status_code, 200)
+        log_exception.assert_called_once_with(
+            "Invalid CALLED_STATION_IDS for %s", "test-org"
+        )
+        self.assertIsNotNone(RadiusAccounting.objects.get().stop_time)
+
     @mock.patch.object(
         app_settings,
         "CALLED_STATION_IDS",
@@ -850,6 +943,24 @@ class TestFreeradiusApi(AcctMixin, ApiTokenMixin, BaseTestCase):
             self.assertEqual(RadiusAccounting.objects.count(), 1)
             ra.refresh_from_db()
             self.assertEqual(ra.called_station_id, "00-00-11-11-22-22")
+
+        for incoming, expected in (
+            ("00-27-22-F3-FA-F1:hostname", "00:00:11:11:22:22"),
+            ("00:27:22:f3:fa:f1:hostname", "00:00:11:11:22:22"),
+            ("00:27:22:f3:fa:f1:HostName", "00:27:22:f3:fa:f1:HostName"),
+            ("AA-BB-CC-DD-EE-FF", "aa:bb:cc:dd:ee:ff"),
+        ):
+            with self.subTest(incoming=incoming), mock.patch.object(
+                app_settings, "MAC_ADDRESS_FORMAT", "lower-colon"
+            ):
+                ra.called_station_id = "00:00:11:11:22:22"
+                ra.save()
+                data = self.acct_post_data
+                data.update(status_type="Interim-Update", called_station_id=incoming)
+                response = self.post_json(self._get_accounting_params(**data))
+                self.assertEqual(response.status_code, 200)
+                ra.refresh_from_db()
+                self.assertEqual(ra.called_station_id, expected)
 
         with self.subTest("should overwrite if different called station ID"):
             ra.called_station_id = "00-00-11-11-22-22"
@@ -1844,6 +1955,30 @@ class TestTransactionFreeradiusApi(
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.data["control:Auth-Type"], "Accept")
 
+        with self.subTest("Re-authentication after enabling MAC formatting"):
+            with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon"):
+                response = self._authorize_user(
+                    auth_header=self.auth_header,
+                    extra_payload={
+                        "called_station_id": "00:27:22:f3:fa:f1:hostname",
+                        "calling_station_id": "5C-7D-C1-72-A7-3B",
+                    },
+                )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.data["control:Auth-Type"], "Accept")
+
+        with self.subTest("SSID differing only in case is a different network"):
+            with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon"):
+                response = self._authorize_user(
+                    auth_header=self.auth_header,
+                    extra_payload={
+                        "called_station_id": "00:27:22:f3:fa:f1:HostName",
+                        "calling_station_id": "5C-7D-C1-72-A7-3B",
+                    },
+                )
+            self.assertEqual(response.status_code, 401)
+            self.assertEqual(response.data["control:Auth-Type"], "Reject")
+
         simultaneous_use_check.refresh_from_db(fields=["value"])
         with self.subTest("Authorization from different device on same NAS is denied"):
             # User already has one open session (at the limit of 1)
@@ -1867,6 +2002,23 @@ class TestTransactionFreeradiusApi(
                 response.data["control:Auth-Type"],
                 "Reject",
             )
+
+        with self.subTest(
+            "An open session without a calling MAC counts toward the limit"
+        ):
+            RadiusAccounting.objects.filter(unique_id="test_session_1").update(
+                calling_station_id=None
+            )
+            with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon"):
+                response = self._authorize_user(
+                    auth_header=self.auth_header,
+                    extra_payload={
+                        "called_station_id": self.acct_post_data["called_station_id"],
+                        "calling_station_id": self.acct_post_data["calling_station_id"],
+                    },
+                )
+            self.assertEqual(response.status_code, 401)
+            self.assertEqual(response.data["control:Auth-Type"], "Reject")
 
         with self.subTest("Closed sessions are ignored"):
             # Keep limit at 1 and Close all previously open sessions
@@ -2203,6 +2355,15 @@ class TestMacAddressRoaming(AcctMixin, ApiTokenMixin, BaseTransactionTestCase):
                     "CoovaChilli-Max-Total-Octets": 1487813647,
                 },
             )
+
+        with self.subTest("Roaming with a session created before formatting"):
+            with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon"):
+                response = self._authorize_user(
+                    username="00:11:22:33:44:55", password="00:11:22:33:44:55"
+                )
+            self.assertEqual(response.status_code, 200)
+            self.assertIsNotNone(response.data)
+            self.assertEqual(response.data["control:Auth-Type"], "Accept")
         OrganizationRadiusSettings.objects.update(mac_addr_roaming_enabled=False)
 
     def test_mac_addr_roaming_accounting_view(self):

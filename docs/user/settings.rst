@@ -668,6 +668,42 @@ organization radius settings section of the admin interface.
 .. image:: ../images/organization_sms_verification_setting.png
     :alt: SMS verification enabled
 
+``OPENWISP_RADIUS_MAC_ADDRESS_FORMAT``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**Default**: ``None``
+
+By default, accounting and post-authentication records retain the station
+IDs supplied by the NAS. Set this option to normalize MAC addresses in
+``called_station_id`` and ``calling_station_id`` when records are saved.
+
+- ``upper-colon`` produces ``AA:BB:CC:DD:EE:FF``
+- ``lower-colon`` produces ``aa:bb:cc:dd:ee:ff``
+- ``upper-hyphen`` produces ``AA-BB-CC-DD-EE-FF``
+- ``lower-hyphen`` produces ``aa-bb-cc-dd-ee-ff``
+
+For example, with ``OPENWISP_RADIUS_MAC_ADDRESS_FORMAT = "lower-colon"``,
+``AA-BB-CC-DD-EE-FF:Guest-WiFi`` becomes ``aa:bb:cc:dd:ee:ff:Guest-WiFi``.
+Only colon-separated or hyphen-separated MAC addresses are converted.
+Other identifiers and SSID suffixes retain their original spelling.
+
+Changing this setting does not rewrite existing records in bulk. Existing
+station IDs are reformatted when they are saved, for example during an
+Interim-Update or Stop. Updates that exclude the station ID fields leave
+their stored values unchanged.
+
+When formatting is enabled, roaming, reauthentication, NAS restart cleanup
+and called station ID conversion also match previously stored MAC
+addresses regardless of case or separator. SSID suffixes must still match
+exactly.
+
+On databases that support expression indexes, migration ``0053`` adds an
+index for looking up open sessions by calling MAC address. The index is
+built even when formatting is disabled. PostgreSQL builds it concurrently
+so accounting writes can continue. Other databases use their standard
+index creation procedure, which may block writes. On large tables, plan
+for the time and disk space needed to build it during the upgrade.
+
 ``OPENWISP_RADIUS_MAC_ADDR_ROAMING_ENABLED``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

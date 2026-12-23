@@ -1,13 +1,16 @@
 import logging
 import os
-from unittest import mock
+from datetime import timedelta
+from unittest import mock, skipIf
 from uuid import UUID, uuid4
 
+import django
 import swapper
 from django.apps.registry import apps
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
+from django.db import connection, transaction
 from django.db.models import ProtectedError
 from django.urls import reverse
 from django.utils import timezone
@@ -149,11 +152,61 @@ class TestRadiusAccounting(FileMixin, BaseTestCase):
             with self._get_openvpn_status_mock():
                 options = radiusaccounting_options.copy()
                 options["unique_id"] = "114"
-                radiusaccounting = self._create_radius_accounting(**options)
+                with self.captureOnCommitCallbacks(execute=True):
+                    radiusaccounting = self._create_radius_accounting(**options)
                 radiusaccounting.refresh_from_db()
                 self.assertEqual(
                     radiusaccounting.called_station_id, "CC-CC-CC-CC-CC-0C"
                 )
+
+        with self.subTest("formatted placeholder triggers conversion"):
+            with mock.patch.object(
+                app_settings, "MAC_ADDRESS_FORMAT", "lower-colon"
+            ), self._get_openvpn_status_mock():
+                with self.captureOnCommitCallbacks(execute=True):
+                    session = self._create_radius_accounting(
+                        unique_id="formatted", **radiusaccounting_options
+                    )
+                    session.refresh_from_db()
+                    self.assertEqual(session.called_station_id, "aa:aa:aa:aa:aa:0a")
+                session.refresh_from_db()
+                self.assertEqual(session.called_station_id, "cc:cc:cc:cc:cc:0c")
+
+        with self.subTest("rollback skips conversion"):
+            with mock.patch(
+                "openwisp_radius.tasks.convert_called_station_id.delay"
+            ) as delay:
+                with self.captureOnCommitCallbacks(execute=True), transaction.atomic():
+                    self._create_radius_accounting(
+                        unique_id="rolled-back", **radiusaccounting_options
+                    )
+                    transaction.set_rollback(True)
+                delay.assert_not_called()
+
+    def test_roaming_station_lookup(self):
+        now = timezone.now()
+        for username, address, start in (
+            ("older", "AA:BB:CC:DD:EE:FF", now - timedelta(hours=1)),
+            ("newer", "aA-Bb-cC-Dd-Ee-Ff", now),
+        ):
+            self._create_radius_accounting(
+                unique_id=username,
+                session_id=username,
+                username=username,
+                nas_ip_address="127.0.0.1",
+                calling_station_id=address,
+                start_time=start,
+            )
+        with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon"):
+            station = RadiusAccounting.station_id_query(
+                "calling_station_id", "aa:bb:cc:dd:ee:ff"
+            )
+        sessions = RadiusAccounting.objects.filter(station, stop_time=None).order_by(
+            "-start_time"
+        )
+        self.assertEqual(sessions.first().username, "newer")
+        if connection.vendor == "sqlite":
+            self.assertIn("radacct_calling_upper_stop", sessions[:1].explain())
 
     def test_multiple_accounting_sessions(self):
         radiusaccounting_options = _RADACCT.copy()
@@ -179,6 +232,27 @@ class TestRadiusAccounting(FileMixin, BaseTestCase):
             self.assertEqual(radiusaccounting1.terminate_cause, "Session-Timeout")
             self.assertEqual(radiusaccounting1.stop_time, radiusaccounting1.update_time)
             self.assertEqual(radiusaccounting2.stop_time, None)
+
+        with self.subTest("previous session used a different MAC format"):
+            data = dict(
+                radiusaccounting_options,
+                username="legacy",
+                calling_station_id="bb:bb:bb:bb:bb:0b",
+            )
+            with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "lower-hyphen"):
+                previous = self._create_radius_accounting(unique_id="legacy", **data)
+            other = self._create_org(name="other", slug="other")
+            with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon"):
+                with catch_signal(radius_accounting_closed) as handler:
+                    with self.captureOnCommitCallbacks(execute=True):
+                        self._create_radius_accounting(
+                            unique_id="other", **dict(data, organization=other)
+                        )
+                    handler.assert_called_once()
+                    self.assertEqual(handler.call_args.kwargs["instance"], previous)
+            previous.refresh_from_db()
+            self.assertEqual(previous.calling_station_id, "bb-bb-bb-bb-bb-0b")
+            self.assertEqual(previous.terminate_cause, "Session-Timeout")
 
     def test_radius_accounting_closed_signal_on_commit(self):
         radiusaccounting_options = _RADACCT.copy()
@@ -273,6 +347,82 @@ class TestRadiusAccounting(FileMixin, BaseTestCase):
                 called_station_id=radiusaccounting_options["called_station_id"]
             )
         self.assertEqual(closed_count, 2)
+
+    @skipIf(django.VERSION >= (6, 0), "Django 6 requires keyword save arguments")
+    @mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon")
+    def test_positional_update_fields(self):
+        session = self._create_radius_accounting(
+            unique_id="positional", session_id="1", nas_ip_address="127.0.0.1"
+        )
+        session.called_station_id = "aa-bb-cc-dd-ee-ff"
+        session.stop_time = timezone.now()
+        with self.assertWarns(DeprecationWarning):
+            session.save(False, False, None, ["stop_time"])
+        self.assertEqual(session.called_station_id, "aa-bb-cc-dd-ee-ff")
+        session.refresh_from_db()
+        self.assertIsNotNone(session.stop_time)
+
+    @mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon")
+    def test_iterable_update_fields(self):
+        session = self._create_radius_accounting(
+            unique_id="iterator", session_id="1", nas_ip_address="127.0.0.1"
+        )
+        session.called_station_id = "aa-bb-cc-dd-ee-ff"
+        session.calling_station_id = "11-22-33-44-55-66"
+        session.stop_time = timezone.now()
+        with catch_signal(radius_accounting_closed) as handler:
+            with self.captureOnCommitCallbacks(execute=True):
+                session.save(update_fields=iter(["stop_time", "calling_station_id"]))
+            handler.assert_called_once()
+        self.assertEqual(session.called_station_id, "aa-bb-cc-dd-ee-ff")
+        session.refresh_from_db()
+        self.assertEqual(session.calling_station_id, "11:22:33:44:55:66")
+        self.assertIsNotNone(session.stop_time)
+
+    @mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon")
+    def test_empty_update_fields_skip_save(self):
+        session = self._create_radius_accounting(
+            unique_id="empty", session_id="1", nas_ip_address="127.0.0.1"
+        )
+        cases = ["list", "iterator"]
+        if django.VERSION < (6, 0):
+            cases.append("positional")
+        for case in cases:
+            with self.subTest(case=case):
+                session.start_time = None
+                session.called_station_id = "aa-bb-cc-dd-ee-ff"
+                with self.assertNumQueries(0):
+                    if case == "positional":
+                        with self.assertWarns(DeprecationWarning):
+                            session.save(False, False, None, [])
+                    else:
+                        session.save(update_fields=[] if case == "list" else iter([]))
+                self.assertIsNone(session.start_time)
+                self.assertEqual(session.called_station_id, "aa-bb-cc-dd-ee-ff")
+
+    def test_deferred_station_id_update_fields(self):
+        session = self._create_radius_accounting(
+            unique_id="deferred",
+            session_id="1",
+            nas_ip_address="127.0.0.1",
+            called_station_id="aa-bb-cc-dd-ee-ff",
+            calling_station_id="11-22-33-44-55-66",
+        )
+        with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon"):
+            deferred_session = RadiusAccounting.objects.defer(
+                "called_station_id", "calling_station_id"
+            ).get(pk=session.pk)
+            deferred_session.save(update_fields=["called_station_id"])
+            deferred_session.refresh_from_db()
+            self.assertEqual(deferred_session.called_station_id, "AA:BB:CC:DD:EE:FF")
+            self.assertEqual(deferred_session.calling_station_id, "11-22-33-44-55-66")
+
+            deferred_full = RadiusAccounting.objects.defer("calling_station_id").get(
+                pk=session.pk
+            )
+            deferred_full.save()
+            deferred_full.refresh_from_db()
+            self.assertEqual(deferred_full.calling_station_id, "11-22-33-44-55-66")
 
     def test_save_update_fields_persists_backfilled_start_time(self):
         options = _RADACCT.copy()
@@ -542,6 +692,14 @@ class TestRadiusReply(BaseTestCase):
 
 
 class TestRadiusPostAuth(BaseTestCase):
+    @mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "lower-colon")
+    def test_iterable_update_fields(self):
+        record = self._create_radius_postauth(username="test", reply="Access-Accept")
+        record.called_station_id = "AA-BB-CC-DD-EE-FF"
+        record.save(update_fields=iter(["called_station_id"]))
+        record.refresh_from_db()
+        self.assertEqual(record.called_station_id, "aa:bb:cc:dd:ee:ff")
+
     def test_string_representation(self):
         radiuspostauthentication = RadiusPostAuth(username="entry username")
         self.assertEqual(
