@@ -397,8 +397,9 @@ class StationIdMixin:
         for field in ("called_station_id", "calling_station_id"):
             if update_fields is not None and field not in update_fields:
                 continue
-            if field not in deferred:
-                setattr(self, field, self.format_station_id(getattr(self, field)))
+            if update_fields is None and field in deferred:
+                continue
+            setattr(self, field, self.format_station_id(getattr(self, field)))
 
     def clean(self):
         super().clean()

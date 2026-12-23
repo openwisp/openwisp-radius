@@ -400,6 +400,30 @@ class TestRadiusAccounting(FileMixin, BaseTestCase):
                 self.assertIsNone(session.start_time)
                 self.assertEqual(session.called_station_id, "aa-bb-cc-dd-ee-ff")
 
+    def test_deferred_station_id_update_fields(self):
+        session = self._create_radius_accounting(
+            unique_id="deferred",
+            session_id="1",
+            nas_ip_address="127.0.0.1",
+            called_station_id="aa-bb-cc-dd-ee-ff",
+            calling_station_id="11-22-33-44-55-66",
+        )
+        with mock.patch.object(app_settings, "MAC_ADDRESS_FORMAT", "upper-colon"):
+            deferred_session = RadiusAccounting.objects.defer(
+                "called_station_id", "calling_station_id"
+            ).get(pk=session.pk)
+            deferred_session.save(update_fields=["called_station_id"])
+            deferred_session.refresh_from_db()
+            self.assertEqual(deferred_session.called_station_id, "AA:BB:CC:DD:EE:FF")
+            self.assertEqual(deferred_session.calling_station_id, "11-22-33-44-55-66")
+
+            deferred_full = RadiusAccounting.objects.defer("calling_station_id").get(
+                pk=session.pk
+            )
+            deferred_full.save()
+            deferred_full.refresh_from_db()
+            self.assertEqual(deferred_full.calling_station_id, "11-22-33-44-55-66")
+
     def test_save_update_fields_persists_backfilled_start_time(self):
         options = _RADACCT.copy()
         session = self._create_radius_accounting(
