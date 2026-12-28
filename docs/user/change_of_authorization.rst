@@ -22,6 +22,14 @@ without an ID, start time or usable NAS address are skipped. Requests are
 never targeted by username alone. This allows enforcing RADIUS limits
 without requiring the user to re-authenticate with the NAS.
 
+A matching accounting session with the same or a later start time, or an
+unknown start time, causes the request to be skipped. A match has the same
+NAS, username and session ID. This check also includes other organizations
+because a NAS may be shared. Consequently, incorrect accounting data from
+another organization can prevent an update even when the NAS is not
+shared. The NAS must match both the username and session ID in the
+request.
+
 The CoA RADIUS packet contains the RADIUS Attributes defined in the new
 *RADIUS Group* of the user. If the new *RADIUS Group* does not specify any
 attributes, the CoA RADIUS packet will unset the attributes set by the

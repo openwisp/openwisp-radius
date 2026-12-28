@@ -1872,6 +1872,121 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
             send.assert_not_called()
             retry.assert_not_called()
 
+    @capture_any_output()
+    @mock.patch.object(RadClient, "perform_change_of_authorization", return_value=True)
+    def test_group_change_allows_reused_session_id_for_another_user(self, send):
+        org = self._get_org()
+        other_org = self._get_org("other org")
+        user = self._get_user_with_org()
+        other_user = self._create_user(username="other-user", email="other@example.com")
+        self._create_nas(
+            name="127.0.0.1",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        session = self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "group-old-user",
+                "session_id": "reused",
+                "start_time": timezone.now() - timedelta(minutes=5),
+            },
+        )
+        self._create_radius_accounting(
+            other_user,
+            other_org,
+            options={
+                "unique_id": "group-other-user",
+                "session_id": "reused",
+                "start_time": timezone.now(),
+            },
+        )
+        self._change_radius_user_group(user, org)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0]["User-Name"], user.username)
+        self.assertEqual(send.call_args.args[0]["Acct-Session-Id"], session.session_id)
+        session.refresh_from_db()
+        self.assertEqual(session.groupname, f"{org.slug}-power-users")
+
+    @capture_any_output()
+    @mock.patch.object(RadClient, "perform_disconnect", return_value=True)
+    def test_captured_disconnect_allows_reused_session_id_for_another_user(self, send):
+        org = self._get_org()
+        other_org = self._get_org("other org")
+        user = self._get_user_with_org()
+        other_user = self._create_user(username="other-user", email="other@example.com")
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
+        self._create_nas(
+            name="127.0.0.1",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        session = self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "disconnect-old-user",
+                "session_id": "reused",
+                "start_time": timezone.now() - timedelta(minutes=5),
+            },
+        )
+        target = coa_manager.capture_sessions(user, org)[0]
+        self._create_radius_accounting(
+            other_user,
+            other_org,
+            options={
+                "unique_id": "disconnect-other-user",
+                "session_id": "reused",
+                "start_time": timezone.now(),
+            },
+        )
+        disconnect_captured_session(str(user.pk), str(org.pk), target)
+        send.assert_called_once_with(
+            {"User-Name": user.username, "Acct-Session-Id": session.session_id}
+        )
+
+    @capture_any_output()
+    @mock.patch.object(RadClient, "perform_change_of_authorization", return_value=True)
+    def test_group_change_skips_reused_session_for_user_in_another_org(self, send):
+        org = self._get_org()
+        other_org = self._get_org("other org")
+        user = self._get_user_with_org()
+        self._create_nas(
+            name="127.0.0.1",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        session = self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "group-original-org",
+                "session_id": "reused",
+                "start_time": timezone.now() - timedelta(minutes=5),
+            },
+        )
+        self._create_radius_accounting(
+            user,
+            other_org,
+            options={
+                "unique_id": "group-other-org",
+                "session_id": "reused",
+                "start_time": timezone.now(),
+            },
+        )
+        self._change_radius_user_group(user, org)
+        send.assert_not_called()
+        session.refresh_from_db()
+        self.assertEqual(session.groupname, None)
+
 
 class TestRegisteredUser(BaseTestCase):
     def test_get_for_user_and_org(self):

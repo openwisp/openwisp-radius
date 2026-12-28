@@ -26,13 +26,14 @@ User = get_user_model()
 
 
 def _reused_session():
-    # A NAS may be shared by organizations, so a newer conflicting row in any
-    # organization makes the old session unsafe to target.
+    # The packet identifies the user and session. A NAS may be shared across
+    # organizations, so matching rows from any organization can indicate reuse.
     return Exists(
         RadiusAccounting.objects.filter(
             Q(start_time__gte=OuterRef("start_time")) | Q(start_time__isnull=True),
             nas_ip_address=OuterRef("nas_ip_address"),
             session_id=OuterRef("session_id"),
+            username=OuterRef("username"),
         ).exclude(pk=OuterRef("pk"))
     )
 
