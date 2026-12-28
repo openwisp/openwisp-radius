@@ -1772,14 +1772,70 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
         other_user = self._create_user(username="other-user", email="other@example.com")
         org.radius_settings.coa_enabled = True
         org.radius_settings.save()
-        self._create_radius_accounting(
-            user, org, options={"start_time": timezone.now()}
+        self._create_nas(
+            name="127.0.0.1",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        accounting = self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "session_id": "identity-check",
+                "nas_ip_address": "127.0.0.1",
+                "start_time": timezone.now(),
+            },
         )
         target = coa_manager.capture_sessions(user, org)[0]
-        with mock.patch.object(Client, "_SendPacket") as send:
+        with mock.patch.object(
+            Client, "_SendPacket", return_value=mock.Mock(code=DisconnectACK)
+        ) as send:
+            disconnect_captured_session(str(user.pk), str(org.pk), target)
+            send.assert_called_once()
+            send.reset_mock()
             disconnect_captured_session(str(user.pk), str(other_org.pk), target)
+            send.assert_not_called()
             disconnect_captured_session(str(other_user.pk), str(org.pk), target)
-        send.assert_not_called()
+            send.assert_not_called()
+        accounting.refresh_from_db()
+        self.assertIsNone(accounting.stop_time)
+
+    @capture_any_output()
+    def test_captured_disconnect_skips_session_closed_after_capture(self):
+        org = self._get_org()
+        user = self._get_user_with_org()
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
+        self._create_nas(
+            name="127.0.0.1",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        accounting = self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "session_id": "closed-after-capture",
+                "nas_ip_address": "127.0.0.1",
+                "start_time": timezone.now(),
+            },
+        )
+        target = coa_manager.capture_sessions(user, org)[0]
+        RadiusAccounting.objects.filter(pk=accounting.pk).update(
+            stop_time=timezone.now()
+        )
+        with mock.patch.object(Client, "_SendPacket") as send, mock.patch.object(
+            disconnect_captured_session, "retry"
+        ) as retry:
+            self.assertIsNone(
+                disconnect_captured_session(str(user.pk), str(org.pk), target)
+            )
+            send.assert_not_called()
+            retry.assert_not_called()
 
 
 class TestRegisteredUser(BaseTestCase):

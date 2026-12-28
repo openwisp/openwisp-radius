@@ -266,6 +266,7 @@ class ChangeOfAuthorizationManager:
                 nas_ip_address=target["nas_ip"],
                 session_id=target["session_id"],
                 start_time=started,
+                stop_time__isnull=True,
             )
             .select_related("organization__radius_settings")
             .annotate(_coa_reused=_reused_session())
@@ -280,6 +281,10 @@ class ChangeOfAuthorizationManager:
             return
         secret = self.get_radsecret_from_radacct(session)
         if not secret:
+            logger.warning(
+                f'No RADIUS secret found for accounting session "{session.unique_id}" '
+                f'in organization "{session.organization}". Skipping disconnect.'
+            )
             return
         return RadClient(
             host=session.nas_ip_address, radsecret=secret
