@@ -1912,6 +1912,61 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
         self.assertEqual(session.groupname, f"{org.slug}-power-users")
 
     @capture_any_output()
+    def test_captured_disconnect_skips_reused_accounting_row(self):
+        org = self._get_org()
+        user = self._get_user_with_org()
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
+        self._create_nas(
+            name="127.0.0.1",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        accounting = self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "session_id": "reused-accounting-row",
+                "nas_ip_address": "127.0.0.1",
+                "start_time": timezone.now(),
+                "update_time": timezone.now(),
+            },
+        )
+        target = coa_manager.capture_sessions(user, org)[0]
+        RadiusAccounting.objects.filter(pk=accounting.pk).update(
+            stop_time=None,
+            update_time=timezone.now() + timedelta(seconds=1),
+        )
+        with mock.patch.object(Client, "_SendPacket") as send:
+            disconnect_captured_session(str(user.pk), str(org.pk), target)
+        send.assert_not_called()
+
+    @capture_any_output()
+    def test_captured_disconnect_queue_broker_failure_is_reported(self):
+        org = self._get_org()
+        user = self._get_user_with_org()
+        self._create_radius_accounting(
+            user, org, options={"start_time": timezone.now()}
+        )
+        membership = user.radiususergroup_set.get(group__organization=org)
+        new_group = RadiusGroup.objects.get(
+            organization=org, name=f"{org.slug}-power-users"
+        )
+        from celery.exceptions import OperationalError
+
+        with mock.patch(
+            "openwisp_radius.tasks.disconnect_captured_session.delay",
+            side_effect=OperationalError("broker offline"),
+        ):
+            with self.assertRaises(OperationalError):
+                with transaction.atomic():
+                    targets = coa_manager.capture_sessions(user, org)
+                    membership.change_group(new_group, send_coa=False)
+                    coa_manager.queue_disconnects(user, org, targets)
+
+    @capture_any_output()
     @mock.patch.object(RadClient, "perform_disconnect", return_value=True)
     def test_captured_disconnect_allows_reused_session_id_for_another_user(self, send):
         org = self._get_org()

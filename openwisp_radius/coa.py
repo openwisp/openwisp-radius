@@ -224,10 +224,24 @@ class ChangeOfAuthorizationManager:
                 start_time__isnull=False,
             )
             .exclude(session_id="")
-            .values_list("pk", "username", "nas_ip_address", "session_id", "start_time")
+            .values_list(
+                "pk",
+                "username",
+                "nas_ip_address",
+                "session_id",
+                "start_time",
+                "update_time",
+            )
         )
         targets = []
-        for accounting_id, username, nas_ip, session_id, started in sessions.iterator():
+        for (
+            accounting_id,
+            username,
+            nas_ip,
+            session_id,
+            started,
+            updated,
+        ) in sessions.iterator():
             if not nas_ip or not session_id or not session_id.strip():
                 continue
             targets.append(
@@ -237,6 +251,7 @@ class ChangeOfAuthorizationManager:
                     "nas_ip": nas_ip,
                     "session_id": session_id,
                     "started": started.isoformat(),
+                    "updated": updated.isoformat() if updated else None,
                 }
             )
         return targets
@@ -251,7 +266,6 @@ class ChangeOfAuthorizationManager:
                     str(user.pk), str(organization.pk), target
                 ),
                 using=user._state.db,
-                robust=True,
             )
 
     def disconnect_captured_session(self, user_id, organization_id, target):
@@ -259,16 +273,22 @@ class ChangeOfAuthorizationManager:
         started = parse_datetime(target["started"])
         if not started or not target["session_id"] or not target["nas_ip"]:
             return
+        filters = {
+            "pk": target["id"],
+            "organization_id": organization_id,
+            "username": target["username"],
+            "nas_ip_address": target["nas_ip"],
+            "session_id": target["session_id"],
+            "start_time": started,
+            "stop_time__isnull": True,
+        }
+        updated = target.get("updated")
+        if updated:
+            filters["update_time"] = parse_datetime(updated)
+        elif "updated" in target:
+            filters["update_time__isnull"] = True
         session = (
-            RadiusAccounting.objects.filter(
-                pk=target["id"],
-                organization_id=organization_id,
-                username=target["username"],
-                nas_ip_address=target["nas_ip"],
-                session_id=target["session_id"],
-                start_time=started,
-                stop_time__isnull=True,
-            )
+            RadiusAccounting.objects.filter(**filters)
             .select_related("organization__radius_settings")
             .annotate(_coa_reused=_reused_session())
             .first()
