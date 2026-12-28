@@ -2,6 +2,9 @@ import ipaddress
 import logging
 
 from django.contrib.auth import get_user_model
+from django.db import transaction
+from django.db.models import Exists, OuterRef, Q
+from django.utils.dateparse import parse_datetime
 
 from .counters.exceptions import MaxQuotaReached
 from .radclient.client import RadClient
@@ -22,6 +25,18 @@ Nas = load_model("Nas")
 User = get_user_model()
 
 
+def _reused_session():
+    # A NAS may be shared by organizations, so a newer conflicting row in any
+    # organization makes the old session unsafe to target.
+    return Exists(
+        RadiusAccounting.objects.filter(
+            Q(start_time__gte=OuterRef("start_time")) | Q(start_time__isnull=True),
+            nas_ip_address=OuterRef("nas_ip_address"),
+            session_id=OuterRef("session_id"),
+        ).exclude(pk=OuterRef("pk"))
+    )
+
+
 class ChangeOfAuthorizationManager:
     """
     Manages Change of Authorization (CoA) operations for RADIUS users.
@@ -35,7 +50,13 @@ class ChangeOfAuthorizationManager:
         qs = Nas.objects.filter(organization_id=rad_acct.organization_id).only(
             "name", "secret"
         )
-        nas_ip_address = ipaddress.ip_address(rad_acct.nas_ip_address)
+        try:
+            nas_ip_address = ipaddress.ip_address(rad_acct.nas_ip_address)
+        except ValueError:
+            logger.warning(
+                f'Invalid NAS IP address for "{rad_acct.unique_id}" accounting session.'
+            )
+            return
         for nas in qs.iterator():
             try:
                 if nas_ip_address in ipaddress.ip_network(nas.name):
@@ -128,8 +149,8 @@ class ChangeOfAuthorizationManager:
             username=user.username,
             organization_id=new_rad_group.organization_id,
             stop_time__isnull=True,
-        )
-        if not open_sessions:
+        ).annotate(_coa_reused=_reused_session())
+        if not open_sessions.exists():
             logger.warning(
                 f'The user "{user.username} <{user.email}>" does not have any open'
                 " RadiusAccounting sessions. Skipping CoA operation."
@@ -154,7 +175,13 @@ class ChangeOfAuthorizationManager:
             func = "perform_disconnect"
             operation = "Disconnect"
         updated_sessions = []
-        for session in open_sessions:
+        for session in open_sessions.iterator():
+            if not session.start_time or session._coa_reused:
+                logger.warning(
+                    f'Cannot safely identify "{session.unique_id}" accounting session.'
+                    f" Skipping {operation} for this session."
+                )
+                continue
             radsecret = self.get_radsecret_from_radacct(session)
             if not radsecret:
                 logger.warning(
@@ -163,7 +190,14 @@ class ChangeOfAuthorizationManager:
                     " for this session."
                 )
                 continue
+            if not session.session_id or not session.session_id.strip():
+                logger.warning(
+                    f'RadiusAccounting "{session.unique_id}" has no session ID.'
+                    f" Skipping {operation} for this session."
+                )
+                continue
             attributes["User-Name"] = session.username
+            attributes["Acct-Session-Id"] = session.session_id
             client = RadClient(
                 host=session.nas_ip_address,
                 radsecret=radsecret,
@@ -178,6 +212,80 @@ class ChangeOfAuthorizationManager:
                     f' RadiusAccounting object of "{user}" user'
                 )
         RadiusAccounting.objects.bulk_update(updated_sessions, fields=["groupname"])
+
+    def capture_sessions(self, user, organization):
+        """Capture identifiable open sessions before a policy change."""
+        sessions = (
+            RadiusAccounting.objects.filter(
+                username=user.username,
+                organization_id=organization.pk,
+                stop_time__isnull=True,
+                start_time__isnull=False,
+            )
+            .exclude(session_id="")
+            .values_list("pk", "username", "nas_ip_address", "session_id", "start_time")
+        )
+        targets = []
+        for accounting_id, username, nas_ip, session_id, started in sessions.iterator():
+            if not nas_ip or not session_id or not session_id.strip():
+                continue
+            targets.append(
+                {
+                    "id": str(accounting_id),
+                    "username": username,
+                    "nas_ip": nas_ip,
+                    "session_id": session_id,
+                    "started": started.isoformat(),
+                }
+            )
+        return targets
+
+    def queue_disconnects(self, user, organization, targets):
+        """Queue only captured sessions after the caller's transaction commits."""
+        from .tasks import disconnect_captured_session
+
+        for target in targets:
+            transaction.on_commit(
+                lambda target=target: disconnect_captured_session.delay(
+                    str(user.pk), str(organization.pk), target
+                ),
+                using=user._state.db,
+                robust=True,
+            )
+
+    def disconnect_captured_session(self, user_id, organization_id, target):
+        """Skip stale targets instead of disconnecting a newer reused session."""
+        started = parse_datetime(target["started"])
+        if not started or not target["session_id"] or not target["nas_ip"]:
+            return
+        session = (
+            RadiusAccounting.objects.filter(
+                pk=target["id"],
+                organization_id=organization_id,
+                username=target["username"],
+                nas_ip_address=target["nas_ip"],
+                session_id=target["session_id"],
+                start_time=started,
+            )
+            .select_related("organization__radius_settings")
+            .annotate(_coa_reused=_reused_session())
+            .first()
+        )
+        if (
+            not session
+            or session._coa_reused
+            or not User.objects.filter(pk=user_id, username=target["username"]).exists()
+            or not session.organization.radius_settings.coa_enabled
+        ):
+            return
+        secret = self.get_radsecret_from_radacct(session)
+        if not secret:
+            return
+        return RadClient(
+            host=session.nas_ip_address, radsecret=secret
+        ).perform_disconnect(
+            {"User-Name": session.username, "Acct-Session-Id": session.session_id}
+        )
 
 
 coa_manager = ChangeOfAuthorizationManager()

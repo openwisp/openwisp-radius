@@ -16,9 +16,11 @@ specification of the RADIUS protocol described in `RFC 5176
 
 Whenever the *RADIUS Group* of a user is changed, openwisp-radius updates
 the NAS with the user's latest RADIUS Attributes. This is achieved by
-sending CoA RADIUS packet to NAS for all open RADIUS sessions of the user.
-This allows enforcing RADIUS limits without requiring the user to
-re-authenticate with the NAS.
+sending a CoA RADIUS packet to the NAS for each identifiable open RADIUS
+session of the user. Each request includes the session ID. Sessions
+without an ID, start time or usable NAS address are skipped. Requests are
+never targeted by username alone. This allows enforcing RADIUS limits
+without requiring the user to re-authenticate with the NAS.
 
 The CoA RADIUS packet contains the RADIUS Attributes defined in the new
 *RADIUS Group* of the user. If the new *RADIUS Group* does not specify any

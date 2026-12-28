@@ -139,3 +139,12 @@ def process_radius_batch(batch_id, number_of_users=None):
             f"process for {batch} "
             f"(ID: {batch_id})"
         )
+
+
+@shared_task(bind=True, base=OpenwispCeleryTask, max_retries=3)
+def disconnect_captured_session(self, user_id, organization_id, target):
+    from .coa import coa_manager
+
+    result = coa_manager.disconnect_captured_session(user_id, organization_id, target)
+    if result is False:
+        raise self.retry(countdown=30)

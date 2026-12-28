@@ -1,5 +1,6 @@
 import logging
 import os
+from datetime import timedelta
 from unittest import mock
 from uuid import UUID, uuid4
 
@@ -8,21 +9,26 @@ from django.apps.registry import apps
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
+from django.db import transaction
 from django.db.models import ProtectedError
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.translation import override
 from netaddr import EUI, mac_unix
+from pyrad.client import Client
+from pyrad.packet import DisconnectACK, DisconnectNAK
 
 from openwisp_users.tests.utils import TestMultitenantAdminMixin
 from openwisp_utils.tests import capture_any_output, capture_stderr, catch_signal
 
 from .. import settings as app_settings
+from ..api.freeradius_views import AuthorizeView
+from ..coa import coa_manager
 from ..counters.exceptions import MaxQuotaReached
 from ..exceptions import BatchProcessingError
 from ..radclient.client import RadClient
 from ..signals import radius_accounting_closed
-from ..tasks import perform_change_of_authorization
+from ..tasks import disconnect_captured_session, perform_change_of_authorization
 from ..utils import (
     DEFAULT_SESSION_TIME_LIMIT,
     DEFAULT_SESSION_TRAFFIC_LIMIT,
@@ -863,6 +869,31 @@ class TestTransactionRadiusGroup(BaseTransactionTestCase):
         self.assertIsNotNone(new_ug)
         self.assertTrue(new_ug.group.default)
 
+    @capture_any_output()
+    @mock.patch("openwisp_radius.tasks.perform_change_of_authorization.delay")
+    def test_change_group_without_automatic_coa_preserves_membership(self, mocked_task):
+        org = self._get_org()
+        user = self._get_user_with_org()
+        accounting_options = _RADACCT.copy()
+        accounting_options.update(
+            organization=org,
+            username=user.username,
+            unique_id="change-group",
+            start_time=timezone.now(),
+        )
+        self._create_radius_accounting(**accounting_options)
+        membership = user.radiususergroup_set.get(group__organization=org)
+        original_pk = membership.pk
+        new_group = RadiusGroup.objects.get(
+            organization=org, name=f"{org.slug}-power-users"
+        )
+        membership.change_group(new_group, send_coa=False)
+        membership.refresh_from_db()
+        self.assertEqual(membership.pk, original_pk)
+        self.assertEqual(membership.group_id, new_group.pk)
+        self.assertEqual(membership.groupname, new_group.name)
+        mocked_task.assert_not_called()
+
 
 class TestRadiusBatch(BaseTestCase):
     def test_string_representation(self):
@@ -1302,6 +1333,7 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
                 mocked_disconnect.assert_called_once_with(
                     {
                         "User-Name": "tester",
+                        "Acct-Session-Id": str(session.session_id),
                     }
                 )
                 mocked_exception.assert_not_called()
@@ -1359,6 +1391,7 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
         mocked_radclient.assert_called_with(
             {
                 "User-Name": user.username,
+                "Acct-Session-Id": str(rad_acct.session_id),
                 "Session-Timeout": "",
                 "CoovaChilli-Max-Total-Octets": "",
                 "Idle-Timeout": "",
@@ -1376,6 +1409,7 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
         mocked_radclient.assert_called_with(
             {
                 "User-Name": user.username,
+                "Acct-Session-Id": str(rad_acct.session_id),
                 "Session-Timeout": "10800",
                 "CoovaChilli-Max-Total-Octets": "3000000000",
                 "Idle-Timeout": "300",
@@ -1448,12 +1482,304 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
                 "Session-Timeout": "",
                 "CoovaChilli-Max-Total-Octets": "",
                 "User-Name": "tester",
+                "Acct-Session-Id": str(org1_session.session_id),
             }
         )
         org1_session.refresh_from_db()
         self.assertEqual(org1_session.groupname, org1_power_user_group.name)
         org2_session.refresh_from_db()
         self.assertEqual(org2_session.groupname, f"{org2.slug}-users")
+
+    @capture_any_output()
+    def test_captured_disconnects_only_target_old_sessions_on_same_nas(self):
+        org = self._get_org()
+        other_org = self._get_org("other org")
+        user = self._get_user_with_org()
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
+        self._create_nas(
+            name="10.8.0.1",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        old_start = timezone.now() - timedelta(minutes=5)
+        first = self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "old-first",
+                "session_id": "first",
+                "nas_ip_address": "10.8.0.1",
+                "start_time": old_start,
+            },
+        )
+        second = self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "old-second",
+                "session_id": "second",
+                "nas_ip_address": "10.8.0.1",
+                "start_time": old_start,
+            },
+        )
+        self._create_radius_accounting(
+            user,
+            other_org,
+            options={
+                "unique_id": "other-org",
+                "session_id": "other",
+                "nas_ip_address": "10.8.0.1",
+                "start_time": old_start,
+            },
+        )
+        membership = user.radiususergroup_set.get(group__organization=org)
+        new_group = RadiusGroup.objects.get(
+            organization=org, name=f"{org.slug}-power-users"
+        )
+        with mock.patch(
+            "openwisp_radius.tasks.disconnect_captured_session.delay"
+        ) as disconnect_task, mock.patch(
+            "openwisp_radius.tasks.perform_change_of_authorization.delay"
+        ) as automatic_coa_task:
+            with transaction.atomic():
+                targets = coa_manager.capture_sessions(user, org)
+                membership.change_group(new_group, send_coa=False)
+                coa_manager.queue_disconnects(user, org, targets)
+                disconnect_task.assert_not_called()
+            automatic_coa_task.assert_not_called()
+        self.assertEqual(disconnect_task.call_count, 2)
+        self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "fresh",
+                "session_id": "fresh",
+                "nas_ip_address": "10.8.0.1",
+                "start_time": timezone.now(),
+            },
+        )
+        with mock.patch.object(
+            Client,
+            "_SendPacket",
+            autospec=True,
+            return_value=mock.Mock(code=DisconnectACK),
+        ) as send:
+            for call in disconnect_task.call_args_list:
+                disconnect_captured_session(*call.args, **call.kwargs)
+        self.assertEqual(
+            [call.args[0].server for call in send.call_args_list],
+            ["10.8.0.1", "10.8.0.1"],
+        )
+        self.assertCountEqual(
+            [call.args[1]["Acct-Session-Id"][0] for call in send.call_args_list],
+            [first.session_id, second.session_id],
+        )
+
+    @capture_any_output()
+    def test_disconnect_skips_reused_or_missing_session_id(self):
+        org = self._get_org()
+        other_org = self._get_org("other org")
+        user = self._get_user_with_org()
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
+        self._create_nas(
+            name="127.0.0.1",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        old = self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "reuse-old",
+                "session_id": "reused",
+                "start_time": timezone.now() - timedelta(minutes=5),
+            },
+        )
+        missing = self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "missing",
+                "session_id": "temporary",
+                "start_time": timezone.now() - timedelta(minutes=5),
+            },
+        )
+        RadiusAccounting.objects.filter(pk=missing.pk).update(session_id="")
+        targets = coa_manager.capture_sessions(user, org)
+        self.assertEqual([target["id"] for target in targets], [old.pk])
+        newer = self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "reuse-new",
+                "session_id": "reused",
+                "start_time": timezone.now(),
+            },
+        )
+        with mock.patch.object(
+            Client, "_SendPacket", return_value=mock.Mock(code=DisconnectACK)
+        ) as send:
+            disconnect_captured_session(str(user.pk), str(org.pk), targets[0])
+            send.assert_not_called()
+            newer.delete()
+            self._create_radius_accounting(
+                user,
+                other_org,
+                options={
+                    "unique_id": "reuse-other-org",
+                    "session_id": "reused",
+                    "start_time": timezone.now(),
+                },
+            )
+            disconnect_captured_session(str(user.pk), str(org.pk), targets[0])
+            send.assert_not_called()
+
+    @capture_any_output()
+    def test_rollback_discards_queued_disconnects_and_membership_change(self):
+        org = self._get_org()
+        user = self._get_user_with_org()
+        self._create_radius_accounting(
+            user, org, options={"start_time": timezone.now()}
+        )
+        membership = user.radiususergroup_set.get(group__organization=org)
+        old_group_id = membership.group_id
+        new_group = RadiusGroup.objects.get(
+            organization=org, name=f"{org.slug}-power-users"
+        )
+        with mock.patch(
+            "openwisp_radius.tasks.disconnect_captured_session.delay"
+        ) as disconnect_task, mock.patch(
+            "openwisp_radius.tasks.perform_change_of_authorization.delay"
+        ) as automatic_coa_task:
+            with self.assertRaises(RuntimeError):
+                with transaction.atomic():
+                    targets = coa_manager.capture_sessions(user, org)
+                    membership.change_group(new_group, send_coa=False)
+                    coa_manager.queue_disconnects(user, org, targets)
+                    raise RuntimeError("rollback")
+            disconnect_task.assert_not_called()
+            automatic_coa_task.assert_not_called()
+        membership.refresh_from_db()
+        self.assertEqual(membership.group_id, old_group_id)
+
+    @capture_any_output()
+    def test_failed_disconnect_does_not_undo_new_policy(self):
+        org = self._get_org()
+        user = self._get_user_with_org()
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
+        self._create_nas(
+            name="127.0.0.1",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        self._create_radius_accounting(
+            user, org, options={"start_time": timezone.now()}
+        )
+        membership = user.radiususergroup_set.get(group__organization=org)
+        new_group = RadiusGroup.objects.get(
+            organization=org, name=f"{org.slug}-power-users"
+        )
+        with mock.patch(
+            "openwisp_radius.tasks.disconnect_captured_session.delay"
+        ) as disconnect_task:
+            with transaction.atomic():
+                targets = coa_manager.capture_sessions(user, org)
+                membership.change_group(new_group, send_coa=False)
+                coa_manager.queue_disconnects(user, org, targets)
+        with mock.patch.object(
+            Client, "_SendPacket", return_value=mock.Mock(code=DisconnectNAK)
+        ), mock.patch.object(
+            disconnect_captured_session, "retry", side_effect=RuntimeError("retry")
+        ):
+            with self.assertRaises(RuntimeError):
+                disconnect_captured_session(*disconnect_task.call_args.args)
+        membership.refresh_from_db()
+        self.assertEqual(membership.group_id, new_group.pk)
+        replies, status = AuthorizeView().get_replies(user, org.pk)
+        self.assertEqual(status, AuthorizeView.accept_status)
+        self.assertEqual(replies["control:Auth-Type"], "Accept")
+
+    @capture_any_output()
+    @mock.patch.object(RadClient, "perform_change_of_authorization", return_value=True)
+    def test_group_change_skips_session_without_id(self, send):
+        org = self._get_org()
+        user = self._get_user_with_org()
+        self._create_nas(
+            name="127.0.0.1",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        session = self._create_radius_accounting(
+            user, org, options={"start_time": timezone.now()}
+        )
+        RadiusAccounting.objects.filter(pk=session.pk).update(session_id="")
+        self._change_radius_user_group(user, org)
+        send.assert_not_called()
+
+    @capture_any_output()
+    @mock.patch.object(RadClient, "perform_change_of_authorization", return_value=True)
+    def test_group_change_skips_stale_session_with_reused_id(self, send):
+        org = self._get_org()
+        user = self._get_user_with_org()
+        self._create_nas(
+            name="127.0.0.1",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        old = self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "group-old",
+                "session_id": "reused",
+                "start_time": timezone.now() - timedelta(minutes=5),
+            },
+        )
+        fresh = self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "group-fresh",
+                "session_id": "reused",
+                "start_time": timezone.now(),
+            },
+        )
+        self._change_radius_user_group(user, org)
+        send.assert_called_once()
+        old.refresh_from_db()
+        fresh.refresh_from_db()
+        self.assertEqual(old.groupname, None)
+        self.assertEqual(fresh.groupname, f"{org.slug}-power-users")
+
+    @capture_any_output()
+    def test_captured_disconnect_checks_user_and_organization(self):
+        org = self._get_org()
+        other_org = self._get_org("other org")
+        user = self._get_user_with_org()
+        other_user = self._create_user(username="other-user", email="other@example.com")
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
+        self._create_radius_accounting(
+            user, org, options={"start_time": timezone.now()}
+        )
+        target = coa_manager.capture_sessions(user, org)[0]
+        with mock.patch.object(Client, "_SendPacket") as send:
+            disconnect_captured_session(str(user.pk), str(other_org.pk), target)
+            disconnect_captured_session(str(other_user.pk), str(org.pk), target)
+        send.assert_not_called()
 
 
 class TestRegisteredUser(BaseTestCase):
