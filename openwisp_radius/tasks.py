@@ -145,6 +145,11 @@ def process_radius_batch(batch_id, number_of_users=None):
 def disconnect_captured_session(self, user_id, organization_id, target):
     from .coa import coa_manager
 
-    result = coa_manager.disconnect_captured_session(user_id, organization_id, target)
+    try:
+        result = coa_manager.disconnect_captured_session(
+            user_id, organization_id, target
+        )
+    except OSError as error:
+        raise self.retry(exc=error, countdown=30)
     if result is False:
         raise self.retry(countdown=30)
