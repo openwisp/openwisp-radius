@@ -61,6 +61,13 @@ class RadClient(object):
         Returns:
             bool: True if request was accepted by NAS, False otherwise
         """
+        # A username alone can match multiple sessions on the same NAS.
+        session_id = attributes.get("Acct-Session-Id") or attributes.get(
+            "Acct_Session_Id"
+        )
+        if not isinstance(session_id, str) or not session_id.strip():
+            logger.warning(f"Skipping {operation_name}: missing Acct-Session-Id")
+            return False
         request = packet_class(
             secret=self.client.secret, dict=self.client.dict, **attributes
         )

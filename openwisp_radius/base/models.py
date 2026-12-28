@@ -859,6 +859,20 @@ class AbstractRadiusUserGroup(
     def __str__(self):
         return str(self.username)
 
+    def change_group(self, group, *, send_coa=True):
+        """Change this membership in place, optionally leaving CoA to the caller."""
+        if self.group_id and self.group.organization_id != group.organization_id:
+            raise ValidationError(
+                {"group": _("The group must belong to the same organization.")}
+            )
+        self.group = group
+        self.full_clean()
+        self._skip_automatic_coa = not send_coa
+        try:
+            self.save()
+        finally:
+            del self._skip_automatic_coa
+
 
 class AbstractRadiusGroupCheck(
     AutoGroupnameMixin, GroupAttributeValidationMixin, TimeStampedEditableModel

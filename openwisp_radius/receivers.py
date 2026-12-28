@@ -130,6 +130,8 @@ def close_previous_radius_accounting_sessions(instance, created, **kwargs):
 
 
 def radius_user_group_change(sender, instance, **kwargs):
+    if getattr(instance, "_skip_automatic_coa", False):
+        return
     RadiusUserGroup = load_model("RadiusUserGroup")
     RadiusAccounting = load_model("RadiusAccounting")
     try:

@@ -35,6 +35,18 @@ class DeviceAdmin(BaseDeviceAdmin):
         )
         return ctx
 
+    def render_change_form(self, request, context, *args, **kwargs):
+        """Check the active model's permissions because RadiusAccounting is swappable.
+
+        A template check using the standard app label and model name may not
+        match the permissions of an extended app's accounting model.
+        """
+        opts = RadiusAccounting._meta
+        context["can_view_radius_accounting"] = request.user.has_perm(
+            f"{opts.app_label}.view_{opts.model_name}"
+        ) or request.user.has_perm(f"{opts.app_label}.change_{opts.model_name}")
+        return super().render_change_form(request, context, *args, **kwargs)
+
 
 admin.site.unregister(Device)
 admin.site.register(Device, DeviceAdmin)

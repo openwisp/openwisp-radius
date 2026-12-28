@@ -51,6 +51,8 @@ ATTRIBUTE	Login-LAT-Group				36	octets
 ATTRIBUTE	Framed-AppleTalk-Link			37	integer
 ATTRIBUTE	Framed-AppleTalk-Network		38	integer
 ATTRIBUTE	Framed-AppleTalk-Zone			39	string
+# RFC 2866 accounting identifier required to target CoA and Disconnect requests.
+ATTRIBUTE	Acct-Session-Id				44	string
 
 ATTRIBUTE	CHAP-Challenge				60	octets
 ATTRIBUTE	NAS-Port-Type				61	integer
