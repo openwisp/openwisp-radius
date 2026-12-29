@@ -26,8 +26,8 @@ User = get_user_model()
 
 
 def _reused_session():
-    # The packet identifies the user and session. A NAS may be shared across
-    # organizations, so matching rows from any organization can indicate reuse.
+    # Match the full RADIUS identity: NAS, session ID, and username.
+    # A shared NAS or reused session ID alone is not enough to mark reuse.
     return Exists(
         RadiusAccounting.objects.filter(
             Q(start_time__gte=OuterRef("start_time")) | Q(start_time__isnull=True),

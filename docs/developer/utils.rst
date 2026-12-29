@@ -57,12 +57,13 @@ update to emit this signal once for each closed session.
 Session-targeted CoA operations
 -------------------------------
 
-Integrations can change a user's RADIUS group without triggering the
-automatic CoA signal by calling:
+Integrations can change a user's RADIUS group membership without
+triggering the automatic CoA signal by calling ``change_group`` on a
+``RadiusUserGroup`` instance:
 
 .. code-block:: python
 
-    membership.change_group(new_group, send_coa=False)
+    radius_user_group.change_group(new_group, send_coa=False)
 
 ``change_group`` validates that the new group belongs to the same
 organization. The default ``send_coa=True`` preserves automatic CoA
@@ -79,7 +80,7 @@ can capture and queue those sessions explicitly:
 
     with transaction.atomic():
         targets = coa_manager.capture_sessions(user, organization)
-        membership.change_group(new_group, send_coa=False)
+        radius_user_group.change_group(new_group, send_coa=False)
         coa_manager.queue_disconnects(user, organization, targets)
 
 ``capture_sessions`` returns identifiable open accounting sessions for the

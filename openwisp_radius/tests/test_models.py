@@ -5,6 +5,7 @@ from unittest import mock
 from uuid import UUID, uuid4
 
 import swapper
+from celery.exceptions import OperationalError
 from django.apps.registry import apps
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -1971,7 +1972,6 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
         new_group = RadiusGroup.objects.get(
             organization=org, name=f"{org.slug}-power-users"
         )
-        from celery.exceptions import OperationalError
 
         broker_error = OperationalError("broker offline")
         with mock.patch(
