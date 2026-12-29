@@ -1947,7 +1947,7 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
         )
 
     @capture_any_output()
-    def test_captured_disconnect_queue_broker_failure_is_reported(self):
+    def test_captured_disconnect_queue_broker_failure_is_logged(self):
         org = self._get_org()
         user = self._get_user_with_org()
         self._create_radius_accounting(
@@ -1978,14 +1978,57 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
             "openwisp_radius.tasks.disconnect_captured_session.delay",
             side_effect=[broker_error, None],
         ) as publish:
-            with self.assertRaises(OperationalError):
-                with transaction.atomic():
-                    targets = coa_manager.capture_sessions(user, org)
-                    membership.change_group(new_group, send_coa=False)
-                    coa_manager.queue_disconnects(user, org, targets)
+            with transaction.atomic():
+                targets = coa_manager.capture_sessions(user, org)
+                membership.change_group(new_group, send_coa=False)
+                coa_manager.queue_disconnects(user, org, targets)
         self.assertEqual(publish.call_count, 2)
         membership.refresh_from_db()
         self.assertEqual(membership.group_id, new_group.pk)
+
+    @capture_any_output()
+    def test_captured_disconnect_broker_failure_does_not_stop_later_callback(self):
+        org = self._get_org()
+        user = self._get_user_with_org()
+        self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "first-callback-session",
+                "session_id": "first-callback",
+                "start_time": timezone.now(),
+            },
+        )
+        first_targets = coa_manager.capture_sessions(user, org)
+        second_org = self._get_org("second callback org")
+        second_user = self._create_user(
+            username="second-callback-user", email="second-callback@example.com"
+        )
+        self._create_org_user(
+            user=second_user,
+            organization=second_org,
+        )
+        self._create_radius_accounting(
+            second_user,
+            second_org,
+            options={
+                "unique_id": "second-callback-session",
+                "session_id": "second-callback",
+                "start_time": timezone.now(),
+            },
+        )
+        second_targets = coa_manager.capture_sessions(second_user, second_org)
+        from celery.exceptions import OperationalError
+
+        broker_error = OperationalError("broker offline")
+        with mock.patch(
+            "openwisp_radius.tasks.disconnect_captured_session.delay",
+            side_effect=[broker_error, None],
+        ) as publish:
+            with transaction.atomic():
+                coa_manager.queue_disconnects(user, org, first_targets)
+                coa_manager.queue_disconnects(second_user, second_org, second_targets)
+        self.assertEqual(publish.call_count, 2)
 
     @capture_any_output()
     @mock.patch.object(RadClient, "perform_disconnect", return_value=True)

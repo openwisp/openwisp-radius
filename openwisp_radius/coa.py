@@ -258,22 +258,17 @@ class ChangeOfAuthorizationManager:
         from .tasks import disconnect_captured_session
 
         def publish():
-            first_error = None
             for target in targets:
                 try:
                     disconnect_captured_session.delay(
                         str(user.pk), str(organization.pk), target
                     )
                 except Exception as error:
-                    if first_error is None:
-                        first_error = error
-                    logger.warning(
+                    logger.error(
                         "Failed to queue captured RADIUS disconnect for "
                         f'accounting session "{target.get("id")}" in organization '
                         f'"{organization}": {error}'
                     )
-            if first_error is not None:
-                raise first_error
 
         transaction.on_commit(publish, using=user._state.db)
 
@@ -297,10 +292,16 @@ class ChangeOfAuthorizationManager:
             .annotate(_coa_reused=_reused_session())
             .first()
         )
+        if not session:
+            return
+        if session._coa_reused:
+            logger.warning(
+                f"Captured RADIUS disconnect skipped for reused accounting session "
+                f'"{session.unique_id}" in organization "{session.organization}".'
+            )
+            return
         if (
-            not session
-            or session._coa_reused
-            or not User.objects.filter(pk=user_id, username=target["username"]).exists()
+            not User.objects.filter(pk=user_id, username=target["username"]).exists()
             or not session.organization.radius_settings.coa_enabled
         ):
             return
