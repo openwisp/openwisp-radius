@@ -1977,12 +1977,14 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
         with mock.patch(
             "openwisp_radius.tasks.disconnect_captured_session.delay",
             side_effect=[broker_error, None],
-        ) as publish:
+        ) as publish, mock.patch("openwisp_radius.coa.logger.error") as log_error:
             with transaction.atomic():
                 targets = coa_manager.capture_sessions(user, org)
                 membership.change_group(new_group, send_coa=False)
                 coa_manager.queue_disconnects(user, org, targets)
         self.assertEqual(publish.call_count, 2)
+        log_error.assert_called_once()
+        self.assertIn("first-broker-session", log_error.call_args.args[0])
         membership.refresh_from_db()
         self.assertEqual(membership.group_id, new_group.pk)
 
@@ -2057,11 +2059,13 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
         with mock.patch(
             "openwisp_radius.tasks.disconnect_captured_session.delay",
             side_effect=[broker_error, None],
-        ) as publish:
+        ) as publish, mock.patch("openwisp_radius.coa.logger.error") as log_error:
             with transaction.atomic():
                 coa_manager.queue_disconnects(user, org, first_targets)
                 coa_manager.queue_disconnects(second_user, second_org, second_targets)
         self.assertEqual(publish.call_count, 2)
+        log_error.assert_called_once()
+        self.assertIn("first-callback-session", log_error.call_args.args[0])
 
     @capture_any_output()
     @mock.patch.object(RadClient, "perform_disconnect", return_value=True)
