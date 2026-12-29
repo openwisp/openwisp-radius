@@ -1987,6 +1987,39 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
         self.assertEqual(membership.group_id, new_group.pk)
 
     @capture_any_output()
+    def test_captured_disconnect_queue_snapshots_targets_before_commit(self):
+        org = self._get_org()
+        user = self._get_user_with_org()
+        self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "snapshot-first-session",
+                "session_id": "snapshot-first",
+                "start_time": timezone.now(),
+            },
+        )
+        self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "snapshot-second-session",
+                "session_id": "snapshot-second",
+                "start_time": timezone.now(),
+            },
+        )
+        targets = coa_manager.capture_sessions(user, org)
+
+        with mock.patch(
+            "openwisp_radius.tasks.disconnect_captured_session.delay"
+        ) as publish:
+            with transaction.atomic():
+                coa_manager.queue_disconnects(user, org, targets)
+                targets.clear()
+
+        self.assertEqual(publish.call_count, 2)
+
+    @capture_any_output()
     def test_captured_disconnect_broker_failure_does_not_stop_later_callback(self):
         org = self._get_org()
         user = self._get_user_with_org()

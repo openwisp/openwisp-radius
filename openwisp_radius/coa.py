@@ -257,6 +257,8 @@ class ChangeOfAuthorizationManager:
         """Queue only captured sessions after the caller's transaction commits."""
         from .tasks import disconnect_captured_session
 
+        targets = tuple(targets)
+
         def publish():
             for target in targets:
                 try:
