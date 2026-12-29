@@ -1081,9 +1081,10 @@ class RadiusAccountingFilter(AccountingFilter):
         case-insensitive and works across different formats.
         """
         lookup = f"{name}__iexact"
+        address, suffix = value[:17], value[17:]
         return queryset.filter(
-            Q(**{lookup: value.replace(":", "-")})
-            | Q(**{lookup: value.replace("-", ":")})
+            Q(**{lookup: address.replace(":", "-") + suffix})
+            | Q(**{lookup: address.replace("-", ":") + suffix})
         )
 
 

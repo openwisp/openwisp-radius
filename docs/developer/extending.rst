@@ -245,6 +245,47 @@ For more information, refer to the `"Migrations" section in the django
 documentation
 <https://docs.djangoproject.com/en/5.2/topics/migrations/>`_.
 
+.. _radius_custom_mac_index_upgrade:
+
+Upgrading the calling MAC address index
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Existing customized apps must add their own migration for the
+``radacct_calling_upper_stop`` index. The built-in app's migration
+``0053`` does not update swapped models, and changes to the sample app's
+initial migrations only affect fresh databases. Do not edit already
+applied migrations in your deployment.
+
+After upgrading OpenWISP RADIUS, generate a migration using your custom
+app's label (``myradius`` in this example):
+
+.. code-block:: shell
+
+    ./manage.py makemigrations myradius
+
+Review the generated migration for an ``AddIndex`` on ``RadiusAccounting``
+with ``Upper("calling_station_id")``, ``"stop_time"`` and the name
+``radacct_calling_upper_stop``. If your model overrides ``Meta.indexes``,
+include the base model's indexes before generating the migration.
+
+On PostgreSQL, the generated ``AddIndex`` blocks writes while building the
+index. For a live database, put this operation in its own migration, keep
+the dependency on your app's previous migration, set ``atomic = False`` on
+the migration class, and replace ``migrations.AddIndex`` with
+``AddIndexConcurrently`` imported from
+``django.contrib.postgres.operations``. See Django's `concurrent index
+operations documentation
+<https://docs.djangoproject.com/en/5.2/ref/contrib/postgres/operations/#concurrent-index-operations>`_.
+Other databases use standard index creation and may block writes; schedule
+an appropriate maintenance window.
+
+Apply the reviewed migration, allowing time and disk space for the index
+build:
+
+.. code-block:: shell
+
+    ./manage.py migrate myradius
+
 11. Create the admin
 --------------------
 

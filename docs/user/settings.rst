@@ -703,6 +703,8 @@ built even when formatting is disabled. PostgreSQL builds it concurrently
 so accounting writes can continue. Other databases use their standard
 index creation procedure, which may block writes. On large tables, plan
 for the time and disk space needed to build it during the upgrade.
+Customized RADIUS apps own their migrations and need a separate
+:ref:`index upgrade <radius_custom_mac_index_upgrade>`.
 
 ``OPENWISP_RADIUS_MAC_ADDR_ROAMING_ENABLED``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

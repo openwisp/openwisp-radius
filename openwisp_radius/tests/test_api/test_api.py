@@ -10,6 +10,7 @@ from allauth.account.utils import user_pk_to_url_str
 from dj_rest_auth.tests.utils import (
     override_api_settings as override_dj_rest_auth_settings,
 )
+from django.apps import apps as django_apps
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
@@ -18,6 +19,7 @@ from django.contrib.sites.models import Site
 from django.core import mail
 from django.core.cache import cache
 from django.core.mail import EmailMultiAlternatives
+from django.db.migrations.state import ProjectState
 from django.test import override_settings
 from django.urls import reverse
 from django.utils import formats, timezone
@@ -40,10 +42,12 @@ from openwisp_radius.api.serializers import (
 from openwisp_radius.api.views import PasswordResetConfirmView, PasswordResetView
 from openwisp_radius.base.forms import PasswordResetForm
 from openwisp_radius.counters.base import BaseCounter
+from openwisp_radius.migrations import assign_permissions_to_groups
 from openwisp_users.api.serializers import (
     PasswordResetSerializer as UsersPasswordResetSerializer,
 )
 from openwisp_users.base.forms import PasswordResetForm as UsersPasswordResetForm
+from openwisp_users.migrations import create_default_groups
 from openwisp_utils.tests import capture_any_output, capture_stderr
 
 from ...utils import load_model
@@ -2272,6 +2276,39 @@ class TestApi(AcctMixin, ApiTokenMixin, BaseTestCase):
 
 
 class TestTransactionApi(AcctMixin, ApiTokenMixin, BaseTransactionTestCase):
+    def test_formatted_station_filter_regression(self):
+        path = reverse("radius:radius_accounting_list")
+        for style in (None, "upper-hyphen", "lower-colon"):
+            with self.subTest(style=style), mock.patch.object(
+                app_settings, "MAC_ADDRESS_FORMAT", style
+            ):
+                ssid = f"Guest-WiFi:{style}"
+                data = self.acct_post_data
+                data.update(
+                    unique_id=ssid,
+                    status_type="Start",
+                    called_station_id=f"AA:BB:CC:DD:EE:FF:{ssid}",
+                )
+                response = self.client.post(
+                    reverse("radius:accounting"),
+                    json.dumps(data),
+                    content_type="application/json",
+                    HTTP_AUTHORIZATION=self.auth_header,
+                )
+                self.assertEqual(response.status_code, 201)
+                self.client.force_login(self._get_admin())
+                for address in ("aa:bb:cc:dd:ee:ff", "AA-BB-CC-DD-EE-FF"):
+                    response = self.client.get(
+                        path, {"called_station_id": f"{address}:{ssid}"}
+                    )
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(
+                        [row["unique_id"] for row in response.data],
+                        [ssid],
+                        "Station searches must preserve the SSID suffix",
+                    )
+                self.client.logout()
+
     @freeze_time("2018-03-02T11:43:24+01:00")
     def test_user_radius_usage_view(self):
         auth_url = reverse("radius:user_auth_token", args=[self.default_org.slug])
@@ -2512,9 +2549,13 @@ class TestTransactionApi(AcctMixin, ApiTokenMixin, BaseTransactionTestCase):
             response = self.client.get(path)
             self.assertEqual(response.status_code, 401)
 
-        org1_user = self._create_org_user(organization=org1, is_admin=False)
-        administrator = Group.objects.get(name="Administrator")
-        org1_user.user.groups.add(administrator)
+        # TransactionTestCase flushes the default groups created by migrations.
+        test_apps = ProjectState.from_apps(django_apps).apps
+        create_default_groups(test_apps, None)
+        assign_permissions_to_groups(test_apps, None)
+        org1_user = self._create_org_user(
+            organization=org1, user=self._create_administrator(), is_admin=False
+        )
         self.client.force_login(org1_user.user)
         with self.subTest("Test organization user (not organization manager)"):
             response = self.client.get(path)
