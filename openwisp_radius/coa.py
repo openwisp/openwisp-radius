@@ -26,13 +26,14 @@ User = get_user_model()
 
 
 def _reused_session():
-    # A NAS may be shared by organizations, so a newer conflicting row in any
-    # organization makes the old session unsafe to target.
+    # Match the full RADIUS identity: NAS, session ID, and username.
+    # A shared NAS or reused session ID alone is not enough to mark reuse.
     return Exists(
         RadiusAccounting.objects.filter(
             Q(start_time__gte=OuterRef("start_time")) | Q(start_time__isnull=True),
             nas_ip_address=OuterRef("nas_ip_address"),
             session_id=OuterRef("session_id"),
+            username=OuterRef("username"),
         ).exclude(pk=OuterRef("pk"))
     )
 
@@ -223,10 +224,22 @@ class ChangeOfAuthorizationManager:
                 start_time__isnull=False,
             )
             .exclude(session_id="")
-            .values_list("pk", "username", "nas_ip_address", "session_id", "start_time")
+            .values_list(
+                "pk",
+                "username",
+                "nas_ip_address",
+                "session_id",
+                "start_time",
+            )
         )
         targets = []
-        for accounting_id, username, nas_ip, session_id, started in sessions.iterator():
+        for (
+            accounting_id,
+            username,
+            nas_ip,
+            session_id,
+            started,
+        ) in sessions.iterator():
             if not nas_ip or not session_id or not session_id.strip():
                 continue
             targets.append(
@@ -244,38 +257,53 @@ class ChangeOfAuthorizationManager:
         """Queue only captured sessions after the caller's transaction commits."""
         from .tasks import disconnect_captured_session
 
-        for target in targets:
-            transaction.on_commit(
-                lambda target=target: disconnect_captured_session.delay(
-                    str(user.pk), str(organization.pk), target
-                ),
-                using=user._state.db,
-                robust=True,
-            )
+        targets = tuple(targets)
+
+        def publish():
+            for target in targets:
+                try:
+                    disconnect_captured_session.delay(
+                        str(user.pk), str(organization.pk), target
+                    )
+                except Exception as error:
+                    logger.error(
+                        "Failed to queue captured RADIUS disconnect for "
+                        f'accounting session "{target.get("id")}" in organization '
+                        f'"{organization}": {error}'
+                    )
+
+        transaction.on_commit(publish, using=user._state.db)
 
     def disconnect_captured_session(self, user_id, organization_id, target):
         """Skip stale targets instead of disconnecting a newer reused session."""
         started = parse_datetime(target["started"])
         if not started or not target["session_id"] or not target["nas_ip"]:
             return
+        filters = {
+            "pk": target["id"],
+            "organization_id": organization_id,
+            "username": target["username"],
+            "nas_ip_address": target["nas_ip"],
+            "session_id": target["session_id"],
+            "start_time": started,
+            "stop_time__isnull": True,
+        }
         session = (
-            RadiusAccounting.objects.filter(
-                pk=target["id"],
-                organization_id=organization_id,
-                username=target["username"],
-                nas_ip_address=target["nas_ip"],
-                session_id=target["session_id"],
-                start_time=started,
-                stop_time__isnull=True,
-            )
+            RadiusAccounting.objects.filter(**filters)
             .select_related("organization__radius_settings")
             .annotate(_coa_reused=_reused_session())
             .first()
         )
+        if not session:
+            return
+        if session._coa_reused:
+            logger.warning(
+                f"Captured RADIUS disconnect skipped for reused accounting session "
+                f'"{session.unique_id}" in organization "{session.organization}".'
+            )
+            return
         if (
-            not session
-            or session._coa_reused
-            or not User.objects.filter(pk=user_id, username=target["username"]).exists()
+            not User.objects.filter(pk=user_id, username=target["username"]).exists()
             or not session.organization.radius_settings.coa_enabled
         ):
             return

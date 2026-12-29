@@ -5,6 +5,7 @@ from unittest import mock
 from uuid import UUID, uuid4
 
 import swapper
+from celery.exceptions import OperationalError
 from django.apps.registry import apps
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -1871,6 +1872,276 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
             )
             send.assert_not_called()
             retry.assert_not_called()
+
+    @capture_any_output()
+    @mock.patch.object(RadClient, "perform_change_of_authorization", return_value=True)
+    def test_group_change_allows_reused_session_id_for_another_user(self, send):
+        org = self._get_org()
+        other_org = self._get_org("other org")
+        user = self._get_user_with_org()
+        other_user = self._create_user(username="other-user", email="other@example.com")
+        self._create_nas(
+            name="127.0.0.1",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        session = self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "group-old-user",
+                "session_id": "reused",
+                "start_time": timezone.now() - timedelta(minutes=5),
+            },
+        )
+        self._create_radius_accounting(
+            other_user,
+            other_org,
+            options={
+                "unique_id": "group-other-user",
+                "session_id": "reused",
+                "start_time": timezone.now(),
+            },
+        )
+        self._change_radius_user_group(user, org)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0]["User-Name"], user.username)
+        self.assertEqual(send.call_args.args[0]["Acct-Session-Id"], session.session_id)
+        session.refresh_from_db()
+        self.assertEqual(session.groupname, f"{org.slug}-power-users")
+
+    @capture_any_output()
+    @mock.patch.object(RadClient, "perform_disconnect", return_value=True)
+    def test_captured_disconnect_allows_interim_accounting_update(self, send):
+        org = self._get_org()
+        user = self._get_user_with_org()
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
+        self._create_nas(
+            name="127.0.0.1",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        accounting = self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "session_id": "reused-accounting-row",
+                "nas_ip_address": "127.0.0.1",
+                "start_time": timezone.now(),
+                "update_time": timezone.now(),
+            },
+        )
+        target = coa_manager.capture_sessions(user, org)[0]
+        RadiusAccounting.objects.filter(pk=accounting.pk).update(
+            stop_time=None,
+            update_time=timezone.now() + timedelta(seconds=1),
+        )
+        disconnect_captured_session(str(user.pk), str(org.pk), target)
+        send.assert_called_once_with(
+            {"User-Name": user.username, "Acct-Session-Id": accounting.session_id}
+        )
+
+    @capture_any_output()
+    def test_captured_disconnect_queue_broker_failure_is_logged(self):
+        org = self._get_org()
+        user = self._get_user_with_org()
+        self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "first-broker-session",
+                "session_id": "first-session",
+                "start_time": timezone.now(),
+            },
+        )
+        self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "second-broker-session",
+                "session_id": "second-session",
+                "start_time": timezone.now(),
+            },
+        )
+        membership = user.radiususergroup_set.get(group__organization=org)
+        new_group = RadiusGroup.objects.get(
+            organization=org, name=f"{org.slug}-power-users"
+        )
+
+        broker_error = OperationalError("broker offline")
+        with mock.patch(
+            "openwisp_radius.tasks.disconnect_captured_session.delay",
+            side_effect=[broker_error, None],
+        ) as publish, mock.patch("openwisp_radius.coa.logger.error") as log_error:
+            with transaction.atomic():
+                targets = coa_manager.capture_sessions(user, org)
+                membership.change_group(new_group, send_coa=False)
+                coa_manager.queue_disconnects(user, org, targets)
+        self.assertEqual(publish.call_count, 2)
+        log_error.assert_called_once()
+        self.assertIn("first-broker-session", log_error.call_args.args[0])
+        membership.refresh_from_db()
+        self.assertEqual(membership.group_id, new_group.pk)
+
+    @capture_any_output()
+    def test_captured_disconnect_queue_snapshots_targets_before_commit(self):
+        org = self._get_org()
+        user = self._get_user_with_org()
+        self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "snapshot-first-session",
+                "session_id": "snapshot-first",
+                "start_time": timezone.now(),
+            },
+        )
+        self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "snapshot-second-session",
+                "session_id": "snapshot-second",
+                "start_time": timezone.now(),
+            },
+        )
+        targets = coa_manager.capture_sessions(user, org)
+
+        with mock.patch(
+            "openwisp_radius.tasks.disconnect_captured_session.delay"
+        ) as publish:
+            with transaction.atomic():
+                coa_manager.queue_disconnects(user, org, targets)
+                targets.clear()
+
+        self.assertEqual(publish.call_count, 2)
+
+    @capture_any_output()
+    def test_captured_disconnect_broker_failure_does_not_stop_later_callback(self):
+        org = self._get_org()
+        user = self._get_user_with_org()
+        self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "first-callback-session",
+                "session_id": "first-callback",
+                "start_time": timezone.now(),
+            },
+        )
+        first_targets = coa_manager.capture_sessions(user, org)
+        second_org = self._get_org("second callback org")
+        second_user = self._create_user(
+            username="second-callback-user", email="second-callback@example.com"
+        )
+        self._create_org_user(
+            user=second_user,
+            organization=second_org,
+        )
+        self._create_radius_accounting(
+            second_user,
+            second_org,
+            options={
+                "unique_id": "second-callback-session",
+                "session_id": "second-callback",
+                "start_time": timezone.now(),
+            },
+        )
+        second_targets = coa_manager.capture_sessions(second_user, second_org)
+        from celery.exceptions import OperationalError
+
+        broker_error = OperationalError("broker offline")
+        with mock.patch(
+            "openwisp_radius.tasks.disconnect_captured_session.delay",
+            side_effect=[broker_error, None],
+        ) as publish, mock.patch("openwisp_radius.coa.logger.error") as log_error:
+            with transaction.atomic():
+                coa_manager.queue_disconnects(user, org, first_targets)
+                coa_manager.queue_disconnects(second_user, second_org, second_targets)
+        self.assertEqual(publish.call_count, 2)
+        log_error.assert_called_once()
+        self.assertIn("first-callback-session", log_error.call_args.args[0])
+
+    @capture_any_output()
+    @mock.patch.object(RadClient, "perform_disconnect", return_value=True)
+    def test_captured_disconnect_allows_reused_session_id_for_another_user(self, send):
+        org = self._get_org()
+        other_org = self._get_org("other org")
+        user = self._get_user_with_org()
+        other_user = self._create_user(username="other-user", email="other@example.com")
+        org.radius_settings.coa_enabled = True
+        org.radius_settings.save()
+        self._create_nas(
+            name="127.0.0.1",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        session = self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "disconnect-old-user",
+                "session_id": "reused",
+                "start_time": timezone.now() - timedelta(minutes=5),
+            },
+        )
+        target = coa_manager.capture_sessions(user, org)[0]
+        self._create_radius_accounting(
+            other_user,
+            other_org,
+            options={
+                "unique_id": "disconnect-other-user",
+                "session_id": "reused",
+                "start_time": timezone.now(),
+            },
+        )
+        disconnect_captured_session(str(user.pk), str(org.pk), target)
+        send.assert_called_once_with(
+            {"User-Name": user.username, "Acct-Session-Id": session.session_id}
+        )
+
+    @capture_any_output()
+    @mock.patch.object(RadClient, "perform_change_of_authorization", return_value=True)
+    def test_group_change_skips_reused_session_for_user_in_another_org(self, send):
+        org = self._get_org()
+        other_org = self._get_org("other org")
+        user = self._get_user_with_org()
+        self._create_nas(
+            name="127.0.0.1",
+            organization=org,
+            short_name="test",
+            type="Virtual",
+            secret="testing123",
+        )
+        session = self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "group-original-org",
+                "session_id": "reused",
+                "start_time": timezone.now() - timedelta(minutes=5),
+            },
+        )
+        self._create_radius_accounting(
+            user,
+            other_org,
+            options={
+                "unique_id": "group-other-org",
+                "session_id": "reused",
+                "start_time": timezone.now(),
+            },
+        )
+        self._change_radius_user_group(user, org)
+        send.assert_not_called()
+        session.refresh_from_db()
+        self.assertEqual(session.groupname, None)
 
 
 class TestRegisteredUser(BaseTestCase):

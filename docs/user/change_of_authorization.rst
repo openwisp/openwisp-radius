@@ -22,6 +22,17 @@ without an ID, start time or usable NAS address are skipped. Requests are
 never targeted by username alone. This allows enforcing RADIUS limits
 without requiring the user to re-authenticate with the NAS.
 
+To avoid updating the wrong session, openwisp-radius skips the request if
+another accounting session with the same NAS, username and session ID has
+an equal, later or unknown start time. The NAS must match both the
+username and session ID in the request.
+
+.. note::
+
+    Since multiple organizations may share a NAS, this check covers all
+    organizations. Incorrect accounting data from another organization may
+    therefore prevent an update even when the NAS is not shared.
+
 The CoA RADIUS packet contains the RADIUS Attributes defined in the new
 *RADIUS Group* of the user. If the new *RADIUS Group* does not specify any
 attributes, the CoA RADIUS packet will unset the attributes set by the
