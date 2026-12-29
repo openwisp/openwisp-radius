@@ -1912,7 +1912,8 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
         self.assertEqual(session.groupname, f"{org.slug}-power-users")
 
     @capture_any_output()
-    def test_captured_disconnect_skips_reused_accounting_row(self):
+    @mock.patch.object(RadClient, "perform_disconnect", return_value=True)
+    def test_captured_disconnect_allows_interim_accounting_update(self, send):
         org = self._get_org()
         user = self._get_user_with_org()
         org.radius_settings.coa_enabled = True
@@ -1939,16 +1940,32 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
             stop_time=None,
             update_time=timezone.now() + timedelta(seconds=1),
         )
-        with mock.patch.object(Client, "_SendPacket") as send:
-            disconnect_captured_session(str(user.pk), str(org.pk), target)
-        send.assert_not_called()
+        disconnect_captured_session(str(user.pk), str(org.pk), target)
+        send.assert_called_once_with(
+            {"User-Name": user.username, "Acct-Session-Id": accounting.session_id}
+        )
 
     @capture_any_output()
     def test_captured_disconnect_queue_broker_failure_is_reported(self):
         org = self._get_org()
         user = self._get_user_with_org()
         self._create_radius_accounting(
-            user, org, options={"start_time": timezone.now()}
+            user,
+            org,
+            options={
+                "unique_id": "first-broker-session",
+                "session_id": "first-session",
+                "start_time": timezone.now(),
+            },
+        )
+        self._create_radius_accounting(
+            user,
+            org,
+            options={
+                "unique_id": "second-broker-session",
+                "session_id": "second-session",
+                "start_time": timezone.now(),
+            },
         )
         membership = user.radiususergroup_set.get(group__organization=org)
         new_group = RadiusGroup.objects.get(
@@ -1956,15 +1973,19 @@ class TestChangeOfAuthorization(BaseTransactionTestCase):
         )
         from celery.exceptions import OperationalError
 
+        broker_error = OperationalError("broker offline")
         with mock.patch(
             "openwisp_radius.tasks.disconnect_captured_session.delay",
-            side_effect=OperationalError("broker offline"),
-        ):
+            side_effect=[broker_error, None],
+        ) as publish:
             with self.assertRaises(OperationalError):
                 with transaction.atomic():
                     targets = coa_manager.capture_sessions(user, org)
                     membership.change_group(new_group, send_coa=False)
                     coa_manager.queue_disconnects(user, org, targets)
+        self.assertEqual(publish.call_count, 2)
+        membership.refresh_from_db()
+        self.assertEqual(membership.group_id, new_group.pk)
 
     @capture_any_output()
     @mock.patch.object(RadClient, "perform_disconnect", return_value=True)

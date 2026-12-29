@@ -230,7 +230,6 @@ class ChangeOfAuthorizationManager:
                 "nas_ip_address",
                 "session_id",
                 "start_time",
-                "update_time",
             )
         )
         targets = []
@@ -240,7 +239,6 @@ class ChangeOfAuthorizationManager:
             nas_ip,
             session_id,
             started,
-            updated,
         ) in sessions.iterator():
             if not nas_ip or not session_id or not session_id.strip():
                 continue
@@ -251,7 +249,6 @@ class ChangeOfAuthorizationManager:
                     "nas_ip": nas_ip,
                     "session_id": session_id,
                     "started": started.isoformat(),
-                    "updated": updated.isoformat() if updated else None,
                 }
             )
         return targets
@@ -260,13 +257,25 @@ class ChangeOfAuthorizationManager:
         """Queue only captured sessions after the caller's transaction commits."""
         from .tasks import disconnect_captured_session
 
-        for target in targets:
-            transaction.on_commit(
-                lambda target=target: disconnect_captured_session.delay(
-                    str(user.pk), str(organization.pk), target
-                ),
-                using=user._state.db,
-            )
+        def publish():
+            first_error = None
+            for target in targets:
+                try:
+                    disconnect_captured_session.delay(
+                        str(user.pk), str(organization.pk), target
+                    )
+                except Exception as error:
+                    if first_error is None:
+                        first_error = error
+                    logger.warning(
+                        "Failed to queue captured RADIUS disconnect for "
+                        f'accounting session "{target.get("id")}" in organization '
+                        f'"{organization}": {error}'
+                    )
+            if first_error is not None:
+                raise first_error
+
+        transaction.on_commit(publish, using=user._state.db)
 
     def disconnect_captured_session(self, user_id, organization_id, target):
         """Skip stale targets instead of disconnecting a newer reused session."""
@@ -282,11 +291,6 @@ class ChangeOfAuthorizationManager:
             "start_time": started,
             "stop_time__isnull": True,
         }
-        updated = target.get("updated")
-        if updated:
-            filters["update_time"] = parse_datetime(updated)
-        elif "updated" in target:
-            filters["update_time__isnull"] = True
         session = (
             RadiusAccounting.objects.filter(**filters)
             .select_related("organization__radius_settings")
