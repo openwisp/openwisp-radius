@@ -90,13 +90,12 @@ the user, organization, NAS, session ID, start time, open state and reuse
 condition before sending a disconnect. It retries failed disconnect
 requests up to three times.
 
-Disconnect task publication is attempted for every captured target. A
-broker failure is logged and does not prevent later targets or independent
-commit callbacks from being attempted. The membership change is already
-committed when a publication failure occurs, so callers may need to retry
-or otherwise recover the missed task. Each target publication is
-independent; other targets may still be queued successfully after one
-target fails.
+Task publication after commit is best effort. If publication fails for a
+target, OpenWISP logs the error without reporting it to the caller. It
+still attempts the remaining targets and allows independent commit
+callbacks to run. The membership change stays committed. Worker retries
+apply only to tasks that were queued, so a failed publication can leave a
+session connected under its previous policy.
 
 .. _radius_captive_portal_mock_views:
 
