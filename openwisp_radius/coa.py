@@ -254,7 +254,13 @@ class ChangeOfAuthorizationManager:
         return targets
 
     def queue_disconnects(self, user, organization, targets):
-        """Queue only captured sessions after the caller's transaction commits."""
+        """Queue captured disconnects on a best-effort basis after commit.
+
+        Log publication failures without raising them to the caller so the
+        remaining targets and independent commit callbacks can still run.
+        The policy change is already committed, and the worker cannot retry
+        a disconnect that was never queued.
+        """
         from .tasks import disconnect_captured_session
 
         targets = tuple(targets)
@@ -275,7 +281,14 @@ class ChangeOfAuthorizationManager:
         transaction.on_commit(publish, using=user._state.db)
 
     def disconnect_captured_session(self, user_id, organization_id, target):
-        """Skip stale targets instead of disconnecting a newer reused session."""
+        """Revalidate the captured target before sending a Disconnect request.
+
+        If the NAS reuses the session ID and accounting reopens the same row
+        without changing its start time, the request can reach the replacement
+        session. The accounting record cannot distinguish the two in that case.
+        Comparing update times would also reject routine interim updates for
+        the original session, so we accept this limitation instead.
+        """
         started = parse_datetime(target["started"])
         if not started or not target["session_id"] or not target["nas_ip"]:
             return
