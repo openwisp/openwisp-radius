@@ -17,9 +17,11 @@ def initialize_open_session_traffic(apps, schema_editor):
     try:
         accounting._meta.get_field("organization")
     except FieldDoesNotExist:
-        if not queryset.exists():
-            return
-        raise
+        if queryset.exists():
+            raise
+        # Mark the empty cutover so the first collection counts new traffic.
+        initialize_traffic(None)
+        return
     initialize_traffic(queryset)
 
 

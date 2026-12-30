@@ -81,8 +81,17 @@ def check_group_session_timeouts(app_configs, **kwargs):
     limit = app_settings.session_timeout_limit()
     model = load_model("RadiusGroupReply")
     for alias in kwargs["databases"]:
-        # Database checks also run before migrations create this table.
-        if model._meta.db_table not in connections[alias].introspection.table_names():
+        connection = connections[alias]
+        # FreeRADIUS tables can exist before OpenWISP adds the group relation.
+        if model._meta.db_table not in connection.introspection.table_names():
+            continue
+        with connection.cursor() as cursor:
+            columns = connection.introspection.get_table_description(
+                cursor, model._meta.db_table
+            )
+        if model._meta.get_field("group").column not in {
+            column.name for column in columns
+        }:
             continue
         replies = (
             model.objects.using(alias)

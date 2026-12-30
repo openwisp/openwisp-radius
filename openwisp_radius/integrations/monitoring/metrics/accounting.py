@@ -201,7 +201,8 @@ def initialize_traffic(queryset):
     """Report open-session traffic when upgrading to scheduled collection.
 
     Seed baselines for all sessions in that snapshot. The old collector
-    was responsible for reporting traffic from closed sessions.
+    was responsible for reporting traffic from closed sessions. A None
+    queryset marks an empty cutover before the organization field exists.
     """
     snapshot_time = timezone.now()
     groups = {}
@@ -217,7 +218,11 @@ def initialize_traffic(queryset):
             # Sessions that close between the legacy queue drain and this
             # snapshot can be missed. Already reported sessions that reopen
             # before the snapshot can count twice.
-            rows = _accounting_totals(queryset, include_open=True)
+            rows = (
+                _accounting_totals(queryset, include_open=True)
+                if queryset is not None
+                else iter(())
+            )
             while batch := list(islice(rows, 100)):
                 points = []
                 for row in batch:

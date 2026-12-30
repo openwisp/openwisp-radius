@@ -3740,3 +3740,23 @@ class TestMetrics(CreateDeviceMonitoringMixin, BaseTransactionTestCase):
             [point["username"] for point in points],
             [sha1_hash("first-user"), sha1_hash("second-user")],
         )
+
+    @patch(f"{ACCOUNTING_PATH}.Metric.read", return_value=[])
+    @patch(f"{ACCOUNTING_PATH}.Metric.batch_write")
+    def test_early_cutover_counts_first_session_traffic(self, batch_write, read):
+        cache.delete(RECONCILIATION_STATE_KEY)
+        loader = MigrationLoader(connection)
+        historical_apps = loader.project_state(
+            [("openwisp_radius", "0001_initial_freeradius")]
+        ).apps
+        migration = loader.get_migration(
+            "openwisp_radius_monitoring", "0002_initialize_traffic"
+        )
+        with connection.schema_editor(atomic=False) as schema_editor:
+            migration.operations[0].code(historical_apps, schema_editor)
+        self.assertEqual(cache.get(RECONCILIATION_STATE_KEY)["active"], True)
+        self._create_device()
+        self._create_traffic_session(input_octets=25, start_time=timezone.now())
+        batch_write.reset_mock()
+        reconcile_radius_traffic()
+        self.assertEqual(batch_write.call_args.args[0][0][1]["value"], 25)

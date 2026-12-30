@@ -257,3 +257,21 @@ class TestChecks(TestCase):
                 app_settings.validate_accounting_retention(True)
         self.assertEqual(app_settings.validate_accounting_retention(None), None)
         self.assertEqual(app_settings.validate_accounting_retention(5), 5)
+
+    def test_database_check_skips_legacy_group_reply_schema(self):
+        with connection.cursor() as cursor:
+            cursor.execute("ALTER TABLE radgroupreply RENAME TO saved_radgroupreply")
+            cursor.execute(
+                "CREATE TABLE radgroupreply (id INTEGER PRIMARY KEY, "
+                "groupname VARCHAR(64), attribute VARCHAR(64), "
+                "op VARCHAR(2), value VARCHAR(253))"
+            )
+        try:
+            errors = checks.check_group_session_timeouts(None, databases=["default"])
+            self.assertEqual(errors, [])
+        finally:
+            with connection.cursor() as cursor:
+                cursor.execute("DROP TABLE radgroupreply")
+                cursor.execute(
+                    "ALTER TABLE saved_radgroupreply RENAME TO radgroupreply"
+                )
