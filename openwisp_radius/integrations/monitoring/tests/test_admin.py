@@ -2,7 +2,7 @@ from django.test import TestCase, override_settings, tag
 from django.urls import reverse
 from freezegun import freeze_time
 
-from openwisp_radius.tests import _RADACCT, CreateRadiusObjectsMixin
+from openwisp_radius.tests import _RADACCT, CreateRadiusObjectsMixin, RadiusAccounting
 
 from ..utils import (
     get_datetime_filter_start_datetime,
@@ -20,20 +20,27 @@ class TestDeviceAdmin(CreateRadiusObjectsMixin, CreateDeviceMonitoringMixin, Tes
         admin = self._create_admin()
         self.client.force_login(admin)
 
-    def test_radius_session_tab(self):
+    def test_radius_session_tab_permission(self):
         device = self._create_device()
-        response = self.client.get(
-            reverse(f"admin:{self.app_label}_device_change", args=[device.id])
-        )
-        self.assertEqual(response.status_code, 200)
-        self.assertContains(
-            response,
-            '<div class="js-inline-admin-formset inline-group" id="radius-sessions">',
-        )
-        self.assertContains(
-            response,
-            '<tbody id="radius-session-tbody"></tbody>',
-        )
+        operator = self._create_operator(organizations=[device.organization])
+        group = operator.groups.get(name="Operator")
+        opts = RadiusAccounting._meta
+        self.client.force_login(operator)
+        path = reverse(f"admin:{self.app_label}_device_change", args=[device.pk])
+
+        with self.subTest("with accounting permissions"):
+            response = self.client.get(path)
+            self.assertContains(response, 'id="radius-sessions"')
+            self.assertContains(response, '<tbody id="radius-session-tbody"></tbody>')
+
+        with self.subTest("without accounting permissions"):
+            # The default operator group grants accounting access.
+            permissions = group.permissions.filter(
+                content_type__app_label=opts.app_label,
+                codename__in=[f"view_{opts.model_name}", f"change_{opts.model_name}"],
+            )
+            group.permissions.remove(*permissions)
+            self.assertNotContains(self.client.get(path), 'id="radius-sessions"')
 
     @freeze_time("2025-02-13 00:00:00+05:30")
     @override_settings(TIME_ZONE="Asia/Kolkata")

@@ -9,25 +9,17 @@ openwisp-radius
     :target: https://coveralls.io/github/openwisp/openwisp-radius?branch=master
     :alt: Test Coverage
 
-.. image:: https://img.shields.io/librariesio/release/github/openwisp/openwisp-radius
-    :target: https://libraries.io/github/openwisp/openwisp-radius#repository_dependencies
-    :alt: Dependency monitoring
-
 .. image:: https://img.shields.io/gitter/room/nwjs/nw.js.svg
     :target: https://gitter.im/openwisp/general
     :alt: Chat
 
 .. image:: https://badge.fury.io/py/openwisp-radius.svg
-    :target: http://badge.fury.io/py/openwisp-radius
+    :target: https://pypi.org/project/openwisp-radius/
     :alt: Pypi Version
 
 .. image:: https://pepy.tech/badge/openwisp-radius
     :target: https://pepy.tech/project/openwisp-radius
     :alt: Downloads
-
-.. image:: https://img.shields.io/badge/code%20style-black-000000.svg
-    :target: https://pypi.org/project/black/
-    :alt: code style: black
 
 ---
 
