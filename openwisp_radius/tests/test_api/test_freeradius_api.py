@@ -2222,6 +2222,7 @@ class TestTransactionFreeradiusApi(
         self.assertEqual(
             response.data["reply:Session-Timeout"], {"op": "<=", "value": 3600}
         )
+        self.assertNotIn("Session-Timeout", response.data)
 
         with self.subTest("saved qualified timeout is capped after retention drops"):
             reply.value = "86401"

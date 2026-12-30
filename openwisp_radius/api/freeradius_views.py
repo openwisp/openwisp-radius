@@ -481,8 +481,12 @@ class AuthorizeView(GenericAPIView, IDVerificationHelper):
         """
         maximum_timeout = app_settings.session_timeout_limit(default=None)
         if maximum_timeout is not None:
-            data.setdefault("Session-Timeout", maximum_timeout)
-            for name in ("Session-Timeout", "reply:Session-Timeout"):
+            # TODO: Remove prefixed reply handling once existing entries can be
+            # migrated safely: https://github.com/openwisp/openwisp-radius/issues/854
+            timeout_names = ("Session-Timeout", "reply:Session-Timeout")
+            if not any(name in data for name in timeout_names):
+                data["Session-Timeout"] = maximum_timeout
+            for name in timeout_names:
                 if name not in data:
                     continue
                 reply = data[name]
