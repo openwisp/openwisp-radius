@@ -1,5 +1,6 @@
 from copy import deepcopy
 
+from django.utils.text import format_lazy
 from django.utils.translation import gettext_lazy as _
 from openwisp_monitoring.monitoring.configuration import DEFAULT_COLORS
 
@@ -11,6 +12,7 @@ user_signups_chart_trace_labels = {
     "total": _("Total"),
 }
 user_signups_chart_summary_labels = [_("Total new users")]
+session_chart_summary_labels = [_("Sum of unique RADIUS users per registration method")]
 
 for method, label in REGISTRATION_METHOD_CHOICES:
     if method == "":
@@ -18,6 +20,9 @@ for method, label in REGISTRATION_METHOD_CHOICES:
     user_signups_chart_traces[method] = "stackedbar"
     user_signups_chart_summary_labels.append(
         _("New %(label)s users" % {"label": label})
+    )
+    session_chart_summary_labels.append(
+        format_lazy(_("Total unique RADIUS users ({method})"), method=label)
     )
     user_signups_chart_trace_labels[method] = label
     user_signups_chart_order.append(method)
@@ -70,6 +75,12 @@ total_user_singups_chart_config["label"] = _("Total Registered Users")
 total_user_singups_chart_config["filter__all__"] = True
 total_user_singups_chart_config["order"] = 241
 
+DEVICE_ACCOUNTING_FILTER = (
+    "AND ((content_type = '{content_type}' AND object_id = '{object_id}') "
+    "OR (source_content_type = '{content_type}' "
+    "AND source_object_id = '{object_id}')) "
+)
+
 
 RADIUS_METRICS = {
     "user_signups": {
@@ -95,7 +106,12 @@ RADIUS_METRICS = {
         "name": "{name}",
         "key": "radius_acc",
         "field_name": "input_octets",
-        "related_fields": ["output_octets", "username"],
+        "related_fields": [
+            "output_octets",
+            "username",
+            "baseline_input",
+            "baseline_output",
+        ],
         "charts": {
             "radius_traffic": {
                 "type": "stackedbar+lines",
@@ -118,14 +134,14 @@ RADIUS_METRICS = {
                 ],
                 "unit": "adaptive_prefix+B",
                 "order": 221,
+                # Include old device-tagged points and detached accounting points.
                 "query": {
                     "influxdb": (
                         "SELECT SUM(output_octets) / 1000000000 AS upload, "
                         "SUM(input_octets) / 1000000000 AS download FROM {key} "
                         "WHERE time >= '{time}' {end_date} "
-                        "AND content_type = '{content_type}' "
-                        "AND object_id = '{object_id}' "
-                        "GROUP BY time(1d)"
+                        + DEVICE_ACCOUNTING_FILTER
+                        + "GROUP BY time(1d)"
                     )
                 },
                 "colors": [
@@ -140,12 +156,10 @@ RADIUS_METRICS = {
                 "fill": "none",
                 "trace_type": user_signups_chart_traces,
                 "trace_order": user_signups_chart_order,
-                "title": _("Unique RADIUS Sessions"),
-                "label": _("Unique RADIUS Sessions"),
-                "description": _(
-                    "RADIUS Network traffic (total, download and upload)."
-                ),
-                "summary_labels": user_signups_chart_summary_labels,
+                "title": _("Unique RADIUS Users"),
+                "label": _("Unique RADIUS Users"),
+                "description": _("Unique RADIUS users from accounting sessions."),
+                "summary_labels": session_chart_summary_labels,
                 "trace_labels": user_signups_chart_trace_labels,
                 "unit": "",
                 "order": 222,
@@ -153,9 +167,8 @@ RADIUS_METRICS = {
                     "influxdb": (
                         "SELECT COUNT(DISTINCT(username)) FROM {key} "
                         "WHERE time >= '{time}' {end_date} "
-                        "AND content_type = '{content_type}' "
-                        "AND object_id = '{object_id}' "
-                        "GROUP by time(1d), method"
+                        + DEVICE_ACCOUNTING_FILTER
+                        + "GROUP by time(1d), method"
                     )
                 },
                 "query_default_param": {
@@ -219,12 +232,12 @@ RADIUS_METRICS = {
                 "fill": "none",
                 "trace_type": user_signups_chart_traces,
                 "trace_order": user_signups_chart_order,
-                "title": _("Unique RADIUS Sessions"),
-                "label": _("General RADIUS Sessions"),
+                "title": _("Unique RADIUS Users"),
+                "label": _("General Unique RADIUS Users"),
                 "description": _(
-                    "RADIUS Network traffic (total, download and upload)."
+                    "Unique RADIUS users from accounting sessions collected hourly."
                 ),
-                "summary_labels": user_signups_chart_summary_labels,
+                "summary_labels": session_chart_summary_labels,
                 "trace_labels": user_signups_chart_trace_labels,
                 "unit": "",
                 "order": 243,

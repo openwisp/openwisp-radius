@@ -1,10 +1,14 @@
 from io import StringIO
+from unittest import skipUnless
 from unittest.mock import patch
 
+from django.apps import apps
 from django.contrib.contenttypes.models import ContentType
-from django.core.management import call_command
+from django.core.cache import cache
+from django.core.management import CommandError, call_command
 from django.test import tag
 from django.utils import timezone
+from freezegun import freeze_time
 from swapper import load_model
 
 from openwisp_radius.integrations.monitoring.tests.mixins import (
@@ -14,11 +18,20 @@ from openwisp_radius.integrations.monitoring.utils import sha1_hash
 from openwisp_radius.tests import _RADACCT
 from openwisp_radius.tests.mixins import BaseTransactionTestCase
 
+# Discovery imports tests before filtering tags, but tasks require Monitoring models.
+MONITORING_INSTALLED = apps.is_installed("openwisp_radius.integrations.monitoring")
+if MONITORING_INSTALLED:
+    from openwisp_radius.integrations.monitoring.metrics.accounting import (
+        RECONCILIATION_STATE_KEY,
+    )
+    from openwisp_radius.integrations.monitoring.tasks import reconcile_radius_traffic
+
 RegisteredUser = load_model("openwisp_radius", "RegisteredUser")
 RadiusAccounting = load_model("openwisp_radius", "RadiusAccounting")
 
 
 @tag("radius_monitoring", "rebuild_radius_accounting_metrics")
+@skipUnless(MONITORING_INSTALLED, "RADIUS Monitoring integration is not installed")
 class TestRebuildRadiusAccountingMetrics(
     CreateDeviceMonitoringMixin, BaseTransactionTestCase
 ):
@@ -48,6 +61,8 @@ class TestRebuildRadiusAccountingMetrics(
         )
         options.update(kwargs)
         stop_time = options.pop("stop_time", timezone.now())
+        if "start_time" not in kwargs:
+            options["start_time"] = stop_time - timezone.timedelta(hours=1)
         terminate_cause = options.pop("terminate_cause", "NAS-Reboot")
         session = self._create_radius_accounting(**options)
         RadiusAccounting.objects.filter(pk=session.pk).update(
@@ -77,6 +92,7 @@ class TestRebuildRadiusAccountingMetrics(
         "rebuild_radius_accounting_metrics.timeseries_db.query"
     )
     @patch("logging.Logger.warning")
+    @freeze_time()
     def test_rebuild_radius_accounting_metrics_commit(
         self, mocked_warning, mocked_query
     ):
@@ -92,7 +108,12 @@ class TestRebuildRadiusAccountingMetrics(
             called_station_id=device.mac_address.replace("-", ":").upper(),
         )
         out = StringIO()
-        call_command("rebuild_radius_accounting_metrics", commit=True, stdout=out)
+        call_command(
+            "rebuild_radius_accounting_metrics",
+            commit=True,
+            end=timezone.now().isoformat(),
+            stdout=out,
+        )
         output = out.getvalue()
         self.assertIn("Starting to rebuild 1 accounting metrics.", output)
         self.assertIn("Processed 1 of 1 accounting metrics.", output)
@@ -121,6 +142,7 @@ class TestRebuildRadiusAccountingMetrics(
         )
 
     @patch("logging.Logger.warning")
+    @freeze_time()
     def test_rebuild_radius_accounting_metrics_nas_reboot_filter(self, *args):
         user = self._create_user()
         device = self._create_device()
@@ -140,6 +162,7 @@ class TestRebuildRadiusAccountingMetrics(
         call_command(
             "rebuild_radius_accounting_metrics",
             commit=True,
+            end=timezone.now().isoformat(),
             stdout=out,
         )
         output = out.getvalue()
@@ -148,3 +171,60 @@ class TestRebuildRadiusAccountingMetrics(
         metric = self.metric_model.objects.get(configuration="radius_acc")
         points = metric.chart_set.get(configuration="radius_traffic").read()
         self.assertEqual(points["summary"], {"upload": 9, "download": 8})
+
+    def test_commit_requires_legacy_end_time(self):
+        with self.assertRaisesMessage(
+            CommandError, "--end is required when writing legacy metrics."
+        ):
+            call_command("rebuild_radius_accounting_metrics", commit=True)
+
+    @freeze_time()
+    def test_commit_cannot_rebuild_hourly_period(self):
+        cache.delete(RECONCILIATION_STATE_KEY)
+        reconcile_radius_traffic(seed=True)
+        with self.assertRaisesMessage(
+            CommandError, "--end must be before hourly baseline initialization."
+        ):
+            call_command(
+                "rebuild_radius_accounting_metrics",
+                commit=True,
+                end=timezone.now().isoformat(),
+                stdout=StringIO(),
+            )
+
+    @patch("openwisp_radius.integrations.monitoring.metrics.accounting.Metric.read")
+    def test_commit_end_boundary_with_existing_checkpoint(self, read):
+        read.return_value = [{"time": "2026-01-02T00:00:00+00:00"}]
+        with self.subTest("end before checkpoint"):
+            output = StringIO()
+            call_command(
+                "rebuild_radius_accounting_metrics",
+                commit=True,
+                end="2026-01-01T23:59:59+00:00",
+                stdout=output,
+            )
+            self.assertIn(
+                "Starting to rebuild 0 accounting metrics.", output.getvalue()
+            )
+
+        with self.subTest("end at checkpoint"):
+            with self.assertRaisesMessage(
+                CommandError, "--end must be before hourly baseline initialization."
+            ):
+                call_command(
+                    "rebuild_radius_accounting_metrics",
+                    commit=True,
+                    end="2026-01-02T00:00:00+00:00",
+                    stdout=StringIO(),
+                )
+
+        with self.subTest("end after checkpoint"):
+            with self.assertRaisesMessage(
+                CommandError, "--end must be before hourly baseline initialization."
+            ):
+                call_command(
+                    "rebuild_radius_accounting_metrics",
+                    commit=True,
+                    end="2026-01-02T00:00:01+00:00",
+                    stdout=StringIO(),
+                )
