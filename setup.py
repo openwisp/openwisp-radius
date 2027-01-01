@@ -52,7 +52,7 @@ setup(
         "passlib~=1.9.5",
         "djangorestframework-link-header-pagination~=0.1.1",
         "weasyprint>=65,<71",
-        "dj-rest-auth>=6.0,<7.3",
+        "dj-rest-auth>=6.0,<7.4",
         "django-sendsms~=0.5.0",
         "django-private-storage~=3.1.0",
         "django-ipware>=5.0,<9.1",
