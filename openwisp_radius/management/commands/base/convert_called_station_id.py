@@ -4,6 +4,7 @@ from uuid import UUID
 
 import openvpn_status
 from django.core.management import BaseCommand
+from django.db.models import Q
 from netaddr import EUI, mac_unix
 from telnetlib3 import telnetlib
 
@@ -97,17 +98,22 @@ class BaseConvertCalledStationIdCommand(BaseCommand):
             )
 
     def _get_unconverted_sessions(self, org, unconverted_ids):
-        lookup = dict(
-            called_station_id__in=unconverted_ids,
-            stop_time__isnull=True,
-        )
+        lookup = {"stop_time__isnull": True}
+        if app_settings.MAC_ADDRESS_FORMAT and unconverted_ids:
+            stations = Q()
+            for value in unconverted_ids:
+                stations |= RadiusAccounting.station_id_query(
+                    "called_station_id", value
+                )
+        else:
+            stations = Q(called_station_id__in=unconverted_ids)
         try:
             UUID(org)
         except ValueError:
             lookup["organization__slug"] = org
         else:
             lookup["organization__id"] = org
-        return RadiusAccounting.objects.filter(**lookup).iterator()
+        return RadiusAccounting.objects.filter(stations, **lookup).iterator()
 
     def add_arguments(self, parser):
         parser.add_argument("--unique_id", action="store", type=str, default="")

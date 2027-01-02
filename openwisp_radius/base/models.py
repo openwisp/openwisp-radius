@@ -2,6 +2,7 @@ import csv
 import ipaddress
 import logging
 import os
+import re
 import string
 from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -18,8 +19,10 @@ from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.mail import send_mail
 from django.core.serializers.json import DjangoJSONEncoder
-from django.db import models, transaction
+from django.db import connections, models, transaction
 from django.db.models import JSONField, ProtectedError, Q
+from django.db.models.functions import Substr, Upper
+from django.db.models.lookups import Exact, In
 from django.utils import timezone
 from django.utils.crypto import get_random_string
 from django.utils.formats import number_format
@@ -359,7 +362,67 @@ class AbstractRadiusReply(
         return self.username
 
 
-class AbstractRadiusAccounting(OrgMixin, models.Model):
+class _StationSuffix(Substr):
+    def as_mysql(self, compiler, connection, **extra_context):
+        # MySQL's default text collation ignores case even for exact lookups.
+        sql, params = self.as_sql(compiler, connection, **extra_context)
+        return f"CAST({sql} AS BINARY)", params
+
+
+class StationIdMixin:
+    _station_mac = re.compile(
+        r"([0-9a-f]{2}([:-])(?:[0-9a-f]{2}\2){4}[0-9a-f]{2})(:.*)?", re.I
+    )
+
+    @classmethod
+    def _match_station_mac(cls, value):
+        if app_settings.MAC_ADDRESS_FORMAT and isinstance(value, str):
+            return cls._station_mac.fullmatch(value)
+
+    @classmethod
+    def format_station_id(cls, value):
+        match = cls._match_station_mac(value)
+        if not match:
+            return value
+        style = app_settings.MAC_ADDRESS_FORMAT
+        address, separator, suffix = match.groups()
+        address = address.upper() if style.startswith("upper") else address.lower()
+        target = ":" if style.endswith("colon") else "-"
+        return address.replace(separator, target) + (suffix or "")
+
+    def _format_station_ids(self, update_fields=None):
+        if not app_settings.MAC_ADDRESS_FORMAT:
+            return
+        deferred = self.get_deferred_fields()
+        for field in ("called_station_id", "calling_station_id"):
+            if update_fields is not None and field not in update_fields:
+                continue
+            if update_fields is None and field in deferred:
+                continue
+            setattr(self, field, self.format_station_id(getattr(self, field)))
+
+    def clean(self):
+        super().clean()
+        self._format_station_ids()
+
+    @staticmethod
+    def _prepare_save_args(args, kwargs):
+        # Django 5.2 still accepts update_fields as the fourth positional argument.
+        if len(args) == 4 and kwargs.get("update_fields") is None:
+            args, kwargs["update_fields"] = args[:3], args[3]
+        fields = kwargs.get("update_fields")
+        if fields is not None and not isinstance(fields, frozenset):
+            kwargs["update_fields"] = frozenset(fields)
+        return args
+
+    def save(self, *args, **kwargs):
+        # REST framework's ModelSerializer saves without calling clean().
+        args = self._prepare_save_args(args, kwargs)
+        self._format_station_ids(kwargs.get("update_fields"))
+        return super().save(*args, **kwargs)
+
+
+class AbstractRadiusAccounting(StationIdMixin, OrgMixin, models.Model):
     session_id = models.CharField(
         verbose_name=_("session ID"),
         max_length=64,
@@ -540,6 +603,13 @@ class AbstractRadiusAccounting(OrgMixin, models.Model):
         verbose_name = _("accounting")
         verbose_name_plural = _("accountings")
         abstract = True
+        indexes = [
+            models.Index(
+                Upper("calling_station_id"),
+                "stop_time",
+                name="radacct_calling_upper_stop",
+            )
+        ]
 
     @staticmethod
     def _format_octets(value):
@@ -576,11 +646,12 @@ class AbstractRadiusAccounting(OrgMixin, models.Model):
 
     def save(self, *args, **kwargs):
         created = self._state.adding
+        args = self._prepare_save_args(args, kwargs)
         update_fields = kwargs.get("update_fields")
-        if not self.start_time:
+        if (update_fields is None or update_fields) and not self.start_time:
             self.start_time = now()
             if update_fields is not None:
-                update_fields = set(update_fields) | {"start_time"}
+                update_fields = update_fields | {"start_time"}
                 kwargs["update_fields"] = update_fields
         super(AbstractRadiusAccounting, self).save(*args, **kwargs)
         self._emit_radius_accounting_closed(
@@ -648,12 +719,64 @@ class AbstractRadiusAccounting(OrgMixin, models.Model):
             session.save()
 
     @classmethod
+    def station_id_query(cls, field, value):
+        """Match legacy MAC spellings without changing the case of an SSID."""
+        match = cls._match_station_mac(value)
+        if not match:
+            return Q(**{field: value})
+        address, separator, suffix = match.groups()
+        variants = [address.replace(separator, target) for target in (":", "-")]
+        if (
+            field == "calling_station_id"
+            and not suffix
+            and connections[cls.objects.db].features.supports_expression_indexes
+        ):
+            # Keep NULL station IDs in the session count when exclude() negates this.
+            return Q(
+                In(Upper(field), [variant.upper() for variant in variants]),
+                calling_station_id__isnull=False,
+            )
+        query = Q()
+        for variant in variants:
+            query |= Q(**{f"{field}__iexact": variant + (suffix or "")})
+        if suffix:
+            query &= Q(Exact(_StationSuffix(field, len(address) + 1), suffix))
+        return query
+
+    @classmethod
+    def is_station_placeholder(cls, organization, value):
+        if not value or not app_settings.CALLED_STATION_IDS:
+            return False
+        station_id = cls.format_station_id(value)
+        # Slug keys are supported for older configurations.
+        for key in (str(organization.pk), organization.slug):
+            try:
+                config = app_settings.CALLED_STATION_IDS.get(key, {})
+                placeholders = config.get("unconverted_ids", [])
+                if not isinstance(placeholders, (list, tuple)):
+                    raise TypeError("unconverted_ids must be a list or tuple")
+            except (AttributeError, TypeError):
+                logger.exception("Invalid CALLED_STATION_IDS for %s", key)
+                continue
+            for placeholder in placeholders:
+                if cls.format_station_id(placeholder) == station_id:
+                    return True
+        return False
+
+    def needs_station_conversion(self):
+        return self.is_station_placeholder(self.organization, self.called_station_id)
+
+    @classmethod
     def _close_stale_sessions_on_nas_boot(cls, called_station_id):
         """
         Called during RADIUS Accounting-On.
         """
         if not called_station_id:
             return 0
+        sessions = cls.objects.filter(
+            cls.station_id_query("called_station_id", called_station_id),
+            stop_time__isnull=True,
+        )
         stop_time = now()
         closed_count = 0
         batch_size = 1000
@@ -661,12 +784,7 @@ class AbstractRadiusAccounting(OrgMixin, models.Model):
         while has_more_sessions:
             with transaction.atomic():
                 closed_sessions = list(
-                    cls.objects.select_for_update()
-                    .filter(
-                        called_station_id=called_station_id,
-                        stop_time__isnull=True,
-                    )
-                    .only(
+                    sessions.select_for_update().only(
                         "unique_id",
                         "username",
                         "organization_id",
@@ -927,7 +1045,7 @@ class AbstractRadiusGroupReply(
         return str(self.groupname)
 
 
-class AbstractRadiusPostAuth(OrgMixin, UUIDModel):
+class AbstractRadiusPostAuth(StationIdMixin, OrgMixin, UUIDModel):
     username = models.CharField(verbose_name=_("username"), max_length=64)
     password = models.CharField(
         verbose_name=_("password"), max_length=64, db_column="pass", blank=True

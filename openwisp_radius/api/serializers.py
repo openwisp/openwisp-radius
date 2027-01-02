@@ -298,25 +298,11 @@ class RadiusAccountingSerializer(serializers.ModelSerializer):
         convert_called_station_id command,
         do not overwrite it back to unconverted ID during interim updates
         """
-        ids = app_settings.CALLED_STATION_IDS
-        if not ids or instance.called_station_id == acct_data["called_station_id"]:
-            return acct_data
-        try:
-            organization = acct_data["organization"]
-            if (
-                ids
-                and organization
-                and (organization.slug in ids or str(organization.id) in ids)
-            ):
-                # organization slug is maintained for backward compatibility
-                # but will removed in future versions
-                unconverted_ids = ids.get(str(organization.id), {}).get(
-                    "unconverted_ids", []
-                ) + ids.get(organization.slug, {}).get("unconverted_ids", [])
-                if acct_data["called_station_id"] in unconverted_ids:
-                    acct_data["called_station_id"] = instance.called_station_id
-        except Exception:
-            logger.exception("Got exception in _check_called_station_id")
+        value = acct_data.get("called_station_id")
+        if value != instance.called_station_id and instance.is_station_placeholder(
+            acct_data["organization"], value
+        ):
+            acct_data["called_station_id"] = instance.called_station_id
         return acct_data
 
     class Meta:

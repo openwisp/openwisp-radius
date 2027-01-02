@@ -50,6 +50,19 @@ SOCIAL_REGISTRATION_ENABLED = get_settings_value("SOCIAL_REGISTRATION_ENABLED", 
 SAML_REGISTRATION_CONFIGURED = "djangosaml2" in getattr(settings, "INSTALLED_APPS", [])
 SAML_REGISTRATION_ENABLED = get_settings_value("SAML_REGISTRATION_ENABLED", False)
 MAC_ADDR_ROAMING_ENABLED = get_settings_value("MAC_ADDR_ROAMING_ENABLED", False)
+
+
+def get_mac_address_format():
+    value = get_settings_value("MAC_ADDRESS_FORMAT", None)
+    formats = ("upper-colon", "lower-colon", "upper-hyphen", "lower-hyphen")
+    if value is not None and value not in formats:
+        raise ImproperlyConfigured(
+            f"OPENWISP_RADIUS_MAC_ADDRESS_FORMAT must be None or one of {formats}."
+        )
+    return value
+
+
+MAC_ADDRESS_FORMAT = get_mac_address_format()
 SAML_REGISTRATION_METHOD_LABEL = get_settings_value(
     "SAML_REGISTRATION_METHOD_LABEL", _("Single Sign-On (SAML)")
 )

@@ -1,9 +1,9 @@
 from unittest.mock import patch
 
 from django.core.exceptions import ImproperlyConfigured
-from django.test import TestCase
+from django.test import TestCase, override_settings
 
-from openwisp_radius import checks
+from openwisp_radius import checks, settings
 from openwisp_radius.registration import (
     register_registration_method,
     unregister_registration_method,
@@ -12,6 +12,13 @@ from openwisp_radius.registration import (
 
 
 class TestChecks(TestCase):
+    @override_settings(OPENWISP_RADIUS_MAC_ADDRESS_FORMAT="invalid")
+    def test_invalid_mac_address_format(self):
+        with self.assertRaisesMessage(
+            ImproperlyConfigured, "OPENWISP_RADIUS_MAC_ADDRESS_FORMAT"
+        ):
+            settings.get_mac_address_format()
+
     @patch("openwisp_radius.settings.SOCIAL_REGISTRATION_CONFIGURED", False)
     def test_check_social_registration_enabled(self):
         with patch("openwisp_radius.settings.SOCIAL_REGISTRATION_ENABLED", False):

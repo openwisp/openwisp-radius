@@ -715,6 +715,21 @@ class TestCommands(FileMixin, CallCommandMixin, BaseTestCase):
             radius_acc.refresh_from_db()
             self.assertEqual(radius_acc.called_station_id, "CC-CC-CC-CC-CC-0C")
 
+        with self.subTest("Convert legacy and formatted placeholders in batch"):
+            legacy = self._create_radius_accounting(
+                **dict(options, unique_id="legacy", username="legacy")
+            )
+            with patch.object(
+                app_settings, "MAC_ADDRESS_FORMAT", "lower-colon"
+            ), self._get_openvpn_status_mock():
+                session = self._create_radius_accounting(
+                    **dict(options, unique_id="formatted")
+                )
+                call_command("convert_called_station_id")
+                for record in (legacy, session):
+                    record.refresh_from_db()
+                    self.assertEqual(record.called_station_id, "cc:cc:cc:cc:cc:0c")
+
         with self.subTest("Test session with unique_id does not exist"):
             with patch("logging.Logger.warning") as mocked_logger:
                 call_command("convert_called_station_id", unique_id="111")
