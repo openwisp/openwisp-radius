@@ -319,10 +319,17 @@ class RadiusAccountingSerializer(serializers.ModelSerializer):
             logger.exception("Got exception in _check_called_station_id")
         return acct_data
 
+    def validate_session_id(self, value):
+        if not value.strip():
+            self.fields["session_id"].fail("blank")
+        return value
+
     class Meta:
         model = RadiusAccounting
         fields = "__all__"
         read_only_fields = ("organization",)
+        # CoA and Disconnect must send the exact session ID the NAS reported.
+        extra_kwargs = {"session_id": {"trim_whitespace": False}}
 
 
 class UserGroupCheckSerializer(serializers.ModelSerializer):

@@ -1574,6 +1574,21 @@ class TestFreeradiusApi(AcctMixin, ApiTokenMixin, BaseTestCase):
             session.refresh_from_db()
             self.assertEqual(session.session_time, 0)
 
+    def test_accounting_preserves_session_id_whitespace(self):
+        data = self.acct_post_data
+        data.update(status_type="Start", session_id=f' {data["session_id"]} ')
+        response = self.post_json(data)
+        self.assertEqual(response.status_code, 201)
+        session = RadiusAccounting.objects.get(unique_id=data["unique_id"])
+        self.assertEqual(session.session_id, data["session_id"])
+
+    def test_accounting_rejects_whitespace_only_session_id(self):
+        data = self.acct_post_data
+        data.update(status_type="Start", session_id="  ")
+        response = self.post_json(data)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data["session_id"][0].code, "blank")
+
 
 class TestTransactionFreeradiusApi(
     AcctMixin,

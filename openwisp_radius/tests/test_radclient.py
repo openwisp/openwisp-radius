@@ -19,6 +19,7 @@ class TestRadClient(TestCase):
         client = self._get_client()
         attrs = {
             "Session-Timeout": "10800",
+            "Acct-Session-Id": "session-1",
         }
         mocked_coaack = Mock()
         mocked_coaack.code = CoAACK
@@ -85,6 +86,7 @@ class TestRadClient(TestCase):
         client = self._get_client()
         attrs = {
             "User-Name": "testuser",
+            "Acct-Session-Id": "session-1",
         }
         mocked_disconnect_ack = Mock()
         mocked_disconnect_ack.code = DisconnectACK
@@ -123,3 +125,26 @@ class TestRadClient(TestCase):
                 f"DisconnectNAK received from {client.client.server} "
                 f"for payload: {attrs}"
             )
+
+    def test_requests_include_session_id_in_actual_packets(self):
+        client = self._get_client()
+        coa_ack = Mock(code=CoAACK)
+        disconnect_ack = Mock(code=DisconnectACK)
+        attributes = {"User-Name": "testuser", "Acct-Session-Id": "session-1"}
+        with patch.object(Client, "_SendPacket", return_value=coa_ack) as send:
+            self.assertEqual(client.perform_change_of_authorization(attributes), True)
+            self.assertEqual(send.call_args.args[0]["Acct-Session-Id"], ["session-1"])
+        with patch.object(Client, "_SendPacket", return_value=disconnect_ack) as send:
+            self.assertEqual(client.perform_disconnect(attributes), True)
+            self.assertEqual(send.call_args.args[0]["Acct-Session-Id"], ["session-1"])
+
+    def test_requests_without_session_id_are_not_sent(self):
+        client = self._get_client()
+        with patch.object(Client, "_SendPacket") as send:
+            self.assertEqual(
+                client.perform_change_of_authorization({"User-Name": "testuser"}), False
+            )
+            self.assertEqual(
+                client.perform_disconnect({"User-Name": "testuser"}), False
+            )
+            send.assert_not_called()

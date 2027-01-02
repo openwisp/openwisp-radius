@@ -54,6 +54,49 @@ When closing multiple sessions with ``bulk_update()``, use
 ``RadiusAccounting.emit_radius_accounting_closed()`` after the database
 update to emit this signal once for each closed session.
 
+Session-targeted CoA operations
+-------------------------------
+
+Integrations can change a user's RADIUS group membership without
+triggering the automatic CoA signal by calling ``change_group`` on a
+``RadiusUserGroup`` instance:
+
+.. code-block:: python
+
+    radius_user_group.change_group(new_group, send_coa=False)
+
+``change_group`` validates that the new group belongs to the same
+organization. The default ``send_coa=True`` preserves automatic CoA
+behavior. Setting ``send_coa=False`` skips the automatic operation for
+that change.
+
+To disconnect sessions that were open before a policy change, integrations
+can capture and queue those sessions explicitly:
+
+.. code-block:: python
+
+    from django.db import transaction
+    from openwisp_radius.coa import coa_manager
+
+    with transaction.atomic():
+        targets = coa_manager.capture_sessions(user, organization)
+        radius_user_group.change_group(new_group, send_coa=False)
+        coa_manager.queue_disconnects(user, organization, targets)
+
+``capture_sessions`` returns identifiable open accounting sessions for the
+user and organization. ``queue_disconnects`` registers one disconnect task
+per captured session with ``transaction.on_commit``. The task revalidates
+the user, organization, NAS, session ID, start time, open state and reuse
+condition before sending a disconnect. It retries failed disconnect
+requests up to three times.
+
+Task publication after commit is best effort. If publication fails for a
+target, OpenWISP logs the error without reporting it to the caller. It
+still attempts the remaining targets and allows independent commit
+callbacks to run. The membership change stays committed. Worker retries
+apply only to tasks that were queued, so a failed publication can leave a
+session connected under its previous policy.
+
 .. _radius_captive_portal_mock_views:
 
 Captive portal mock views
